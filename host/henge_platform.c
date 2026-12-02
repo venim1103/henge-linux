@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -601,8 +602,21 @@ static void *console_capture_reader_thread(void *opaque) {
             break;
         }
         if (g_console_orig_stderr_fd >= 0) {
-            ssize_t ignored = write(g_console_orig_stderr_fd, buf, (size_t)n);
-            (void)ignored;
+            struct pollfd pfd;
+            pfd.fd = g_console_orig_stderr_fd;
+            pfd.events = POLLOUT;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, 0);
+            if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                close(g_console_orig_stderr_fd);
+                g_console_orig_stderr_fd = -1;
+            } else if (prc > 0 && (pfd.revents & POLLOUT) != 0) {
+                ssize_t wrc = write(g_console_orig_stderr_fd, buf, (size_t)n);
+                if (wrc < 0 && (errno == EPIPE || errno == EBADF)) {
+                    close(g_console_orig_stderr_fd);
+                    g_console_orig_stderr_fd = -1;
+                }
+            }
         }
 
         /* Strip noisy host SwiftUI/UIKit AttributeGraph stderr cycles so they
@@ -665,6 +679,15 @@ int hengelinux_start_console_capture(const char *log_file_path) {
     }
 
     int saved_err = dup(STDERR_FILENO);
+    if (saved_err >= 0) {
+        int fl = fcntl(saved_err, F_GETFL);
+        if (fl >= 0) {
+            (void)fcntl(saved_err, F_SETFL, fl | O_NONBLOCK);
+        }
+#if defined(__APPLE__) && defined(F_SETNOSIGPIPE)
+        (void)fcntl(saved_err, F_SETNOSIGPIPE, 1);
+#endif
+    }
     fflush(stdout);
     fflush(stderr);
     if (dup2(fds[1], STDOUT_FILENO) < 0 || dup2(fds[1], STDERR_FILENO) < 0) {

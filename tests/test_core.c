@@ -595,6 +595,25 @@ static void test_console_log_capture(void) {
     HENGE_CHECK(strstr(buf, "[test] stderr serial line 2") != NULL);
     HENGE_CHECK(strstr(buf, "AttributeGraph") == NULL);
 
+    /* Burst > 64 KiB of AttributeGraph spam + trailing marker must never stall capture pipe. */
+    for (int i = 0; i < 1200; ++i) {
+        fprintf(stderr, "=== AttributeGraph: cycle detected through attribute %d ===\n", i);
+    }
+    fprintf(stderr, "[test] post-burst sentinel\n");
+    fflush(stderr);
+    for (int wait_i = 0; wait_i < 25; ++wait_i) {
+        char burst_buf[2048] = {0};
+        (void)hengelinux_copy_console_log(burst_buf, sizeof(burst_buf));
+        if (strstr(burst_buf, "[test] post-burst sentinel") != NULL) {
+            break;
+        }
+        nanosleep(&ts, NULL);
+    }
+    char post_buf[2048] = {0};
+    (void)hengelinux_copy_console_log(post_buf, sizeof(post_buf));
+    HENGE_CHECK(strstr(post_buf, "[test] post-burst sentinel") != NULL);
+    HENGE_CHECK(strstr(post_buf, "AttributeGraph") == NULL);
+
     hengelinux_reset_guest_hid_bridge_ready();
     HENGE_CHECK(!hengelinux_is_guest_hid_bridge_ready());
     HENGE_CHECK(!hengelinux_is_guest_hid_bridge_v2());
@@ -1333,9 +1352,18 @@ static void test_phase030c_swapchain_jetsam_cache_telemetry(void) {
     HENGE_CHECK(henge_gpu_swapchain_publish(sc, slot1, NULL, 12ULL, false) == 0);
     HENGE_CHECK(henge_gpu_swapchain_get_front(sc, &front) == 0);
     HENGE_CHECK(front.signal_value == 12ULL && !front.is_srgb);
-    /* Resize tears down prior surfaces and resets front state cleanly. */
+    /* Resize tears down prior surfaces, resets front state, and bumps alloc_generation monotonically. */
+    uint64_t alloc_gen_1 = info0.alloc_generation;
+    HENGE_CHECK(alloc_gen_1 > 0ULL && info1.alloc_generation == alloc_gen_1);
     HENGE_CHECK(henge_gpu_swapchain_resize(sc, 2560U, 1440U, false) == 0);
     HENGE_CHECK(henge_gpu_swapchain_get_front(sc, &front) == -1);
+    HENGE_CHECK(henge_gpu_swapchain_acquire_back(sc, &slot0, &info0) == 0);
+    uint64_t alloc_gen_2 = info0.alloc_generation;
+    HENGE_CHECK(alloc_gen_2 > alloc_gen_1);
+    /* Resizing back to original dimensions still gets a fresh alloc_generation (prevents ABA reuse). */
+    HENGE_CHECK(henge_gpu_swapchain_resize(sc, 1921U, 1080U, false) == 0);
+    HENGE_CHECK(henge_gpu_swapchain_acquire_back(sc, &slot0, &info0) == 0);
+    HENGE_CHECK(info0.alloc_generation > alloc_gen_2);
     henge_gpu_swapchain_destroy(sc);
 
     /* 2. Jetsam VRAM caps, 320 MiB emergency floor, GPU RAM reserves, and 3D OOM enforcement. */

@@ -39,6 +39,7 @@ typedef struct {
     uint32_t bytes_per_row;
     bool     is_srgb;
     uint64_t generation;
+    uint64_t alloc_generation;
 } HengeGpuSwapchainSlot;
 
 typedef struct HengeGpuSwapchain HengeGpuSwapchain;

@@ -179,17 +179,17 @@ static int serve_henge(Conn *c, Request *r) {
                 fb_metal_m,
                 '#include "henge_gpu_surface.h"',
                 '#import "fb_metal.h"\n',
-                '#import "fb_metal.h"\n#include <time.h>\n#include "henge_platform.h"\n#include "henge_gpu_surface.h"\n',
+                '#import "fb_metal.h"\n#include <IOSurface/IOSurfaceRef.h>\n#include <time.h>\n#include "henge_platform.h"\n#include "henge_gpu_surface.h"\n',
             )
         elif '#include "fb_metal.h"\n' in fb_text:
             patch_file(
                 fb_metal_m,
                 '#include "henge_gpu_surface.h"',
                 '#include "fb_metal.h"\n',
-                '#include "fb_metal.h"\n#include <time.h>\n#include "henge_platform.h"\n#include "henge_gpu_surface.h"\n',
+                '#include "fb_metal.h"\n#include <IOSurface/IOSurfaceRef.h>\n#include <time.h>\n#include "henge_platform.h"\n#include "henge_gpu_surface.h"\n',
             )
         else:
-            fb_metal_m.write_text('#include <time.h>\n#include "henge_platform.h"\n#include "henge_gpu_surface.h"\n' + fb_text, encoding="utf-8")
+            fb_metal_m.write_text('#include <IOSurface/IOSurfaceRef.h>\n#include <time.h>\n#include "henge_platform.h"\n#include "henge_gpu_surface.h"\n' + fb_text, encoding="utf-8")
             print(f"[patch] {fb_metal_m}: prepended henge_platform.h + henge_gpu_surface.h")
     else:
         print(f"[patch] {fb_metal_m}: header already applied")
@@ -210,7 +210,7 @@ static int serve_henge(Conn *c, Request *r) {
     id<MTLRenderPipelineState> srgbPipeline;
     BOOL srgbPipelineFailed;
     id<MTLTexture> ioSurfaceTexture;
-    void *lastIoSurfaceRef;
+    uint32_t lastIoSurfaceID;
     uint32_t ioTexW;
     uint32_t ioTexH;
     id<MTLRenderPipelineState> cursorPipeline;
@@ -254,6 +254,10 @@ static int serve_henge(Conn *c, Request *r) {
     hashParity = 0;
     lastVgpuEpoch = 0;
     vgpuForceFullUpload = YES;
+    ioSurfaceTexture = nil;
+    lastIoSurfaceID = 0u;
+    ioTexW = 0u;
+    ioTexH = 0u;
     lastCursorTexGen = 0;
     lastDrawableSize = CGSizeZero;""",
     )
@@ -621,9 +625,19 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             uint32_t parity = 0u;
             uint64_t hval = 0ull;
 
+            uint32_t curIoSurfaceID = hasIoSurface
+                ? (uint32_t)IOSurfaceGetID((IOSurfaceRef)vgpuSnap.iosurface)
+                : 0u;
+            if (!hasIoSurface && ioSurfaceTexture != nil) {
+                ioSurfaceTexture = nil;
+                lastIoSurfaceID = 0u;
+                ioTexW = 0u;
+                ioTexH = 0u;
+            }
+
             if (vgpuMode) {
                 BOOL surfaceDirty = hasIoSurface
-                    ? (!ioSurfaceTexture || lastIoSurfaceRef != vgpuSnap.iosurface ||
+                    ? (!ioSurfaceTexture || curIoSurfaceID == 0u || lastIoSurfaceID != curIoSurfaceID ||
                        ioTexW != w || ioTexH != h)
                     : (!texture || texW != w || texH != h || vgpuForceFullUpload);
                 BOOL needsPresent = (vgpuSnap.epoch != lastVgpuEpoch) || sizeChanged || surfaceDirty;
@@ -659,7 +673,7 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             if (vgpuMode && vgpuSnap.iosurface != NULL &&
                 vgpuSnap.iosurface_w >= 4u && vgpuSnap.iosurface_h >= 4u) {
                 /* Zero-copy IOSurfaceRef consumer path (Phase 0.3.0-C). */
-                if (!ioSurfaceTexture || lastIoSurfaceRef != vgpuSnap.iosurface ||
+                if (!ioSurfaceTexture || curIoSurfaceID == 0u || lastIoSurfaceID != curIoSurfaceID ||
                     ioTexW != vgpuSnap.iosurface_w || ioTexH != vgpuSnap.iosurface_h) {
                     MTLTextureDescriptor *itd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                                    width:vgpuSnap.iosurface_w
@@ -674,7 +688,7 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
                         (void)ex;
                         ioSurfaceTexture = nil;
                     }
-                    lastIoSurfaceRef = ioSurfaceTexture ? vgpuSnap.iosurface : NULL;
+                    lastIoSurfaceID = ioSurfaceTexture ? curIoSurfaceID : 0u;
                     ioTexW = ioSurfaceTexture ? vgpuSnap.iosurface_w : 0u;
                     ioTexH = ioSurfaceTexture ? vgpuSnap.iosurface_h : 0u;
                 }
@@ -945,7 +959,7 @@ void hv_fb_metal_destroy(HvFbDisplay *fb) {
         p->texW = 0;
         p->texH = 0;
         p->ioSurfaceTexture = nil;
-        p->lastIoSurfaceRef = NULL;
+        p->lastIoSurfaceID = 0u;
         p->ioTexW = 0;
         p->ioTexH = 0;
         p->srgbPipeline = nil;

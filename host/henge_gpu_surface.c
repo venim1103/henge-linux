@@ -35,6 +35,7 @@ struct HengeGpuSwapchain {
     uint32_t              width;
     uint32_t              height;
     uint64_t              next_gen;
+    uint64_t              next_alloc_gen;
 };
 
 static uint32_t align_stride_64(uint32_t width) {
@@ -148,6 +149,7 @@ HengeGpuSwapchain *henge_gpu_swapchain_create(void) {
     }
     pthread_mutex_init(&sc->mu, NULL);
     sc->next_gen = 1ULL;
+    sc->next_alloc_gen = 1ULL;
     return sc;
 }
 
@@ -183,6 +185,7 @@ int henge_gpu_swapchain_resize(HengeGpuSwapchain *sc,
     teardown_slots_locked(sc);
 
     uint64_t gen = sc->next_gen++;
+    uint64_t alloc_gen = sc->next_alloc_gen++;
     for (uint32_t i = 0U; i < HENGE_GPU_SWAPCHAIN_SLOTS; i++) {
         uint32_t stride = 0U;
         void *handle = allocate_surface_handle(width, height, &stride);
@@ -197,6 +200,7 @@ int henge_gpu_swapchain_resize(HengeGpuSwapchain *sc,
         sc->slots[i].bytes_per_row = stride;
         sc->slots[i].is_srgb = is_srgb;
         sc->slots[i].generation = gen;
+        sc->slots[i].alloc_generation = alloc_gen;
     }
     sc->width = width;
     sc->height = height;

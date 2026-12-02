@@ -81,6 +81,7 @@ typedef void *(*HengeEglCopyMetalSharedEventFn)(EGLDisplay dpy, EGLSync sync);
 
 typedef struct {
     void      *iosurface_ref;
+    uint64_t   alloc_generation;
     EGLSurface pbuffer;
     GLuint     tex_id;
     GLuint     fbo_id;
@@ -392,8 +393,36 @@ static void angle_release_surface_binding(HengeVirglWorker *w, HengeAngleSurface
         b->tex_id = 0U;
     }
     b->iosurface_ref = NULL;
+    b->alloc_generation = 0ULL;
     b->width = 0U;
     b->height = 0U;
+}
+
+static void angle_release_scanout_bindings(HengeVirglWorker *w, uint32_t scanout_id) {
+    if (w == NULL || w->egl_dpy == EGL_NO_DISPLAY || scanout_id >= HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
+        return;
+    }
+    bool any = false;
+    for (uint32_t i = 0U; i < HENGE_GPU_SWAPCHAIN_SLOTS; i++) {
+        HengeAngleSurfaceBinding *b = &w->surface_bindings[scanout_id][i];
+        if (b->iosurface_ref != NULL || b->pbuffer != EGL_NO_SURFACE ||
+            b->fbo_id != 0U || b->tex_id != 0U) {
+            any = true;
+            break;
+        }
+    }
+    if (!any) {
+        return;
+    }
+    EGLContext ctx = (w->egl_blit_ctx != EGL_NO_CONTEXT) ? w->egl_blit_ctx : w->egl_root_ctx;
+    if (ctx != EGL_NO_CONTEXT) {
+        eglMakeCurrent(w->egl_dpy, w->egl_dummy_surf, w->egl_dummy_surf, ctx);
+    }
+    for (uint32_t i = 0U; i < HENGE_GPU_SWAPCHAIN_SLOTS; i++) {
+        angle_release_surface_binding(w, &w->surface_bindings[scanout_id][i]);
+    }
+    glFinish();
+    virgl_renderer_force_ctx_0();
 }
 
 static void angle_release_all_bindings(HengeVirglWorker *w) {
@@ -642,7 +671,10 @@ static bool angle_blit_scanout_to_iosurface(HengeVirglWorker *w,
     }
 
     HengeAngleSurfaceBinding *b = &w->surface_bindings[scanout_id][slot_idx];
-    if (b->iosurface_ref != slot->iosurface || b->width != slot->width || b->height != slot->height) {
+    if (b->iosurface_ref != slot->iosurface ||
+        b->alloc_generation != slot->alloc_generation ||
+        b->width != slot->width ||
+        b->height != slot->height) {
         angle_release_surface_binding(w, b);
         const EGLint surf_attrs[] = {
             EGL_WIDTH, (EGLint)slot->width,
@@ -677,6 +709,7 @@ static bool angle_blit_scanout_to_iosurface(HengeVirglWorker *w,
         glBindFramebuffer(GL_FRAMEBUFFER, dst_fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst_tex, 0);
         b->iosurface_ref = slot->iosurface;
+        b->alloc_generation = slot->alloc_generation;
         b->pbuffer = pbuf;
         b->tex_id = dst_tex;
         b->fbo_id = dst_fbo;
@@ -1435,7 +1468,36 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                     scanout_id < HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
                     if (w->virgl_initialized && res_id != 0U && rw > 0U && rh > 0U &&
                         w->swapchains[scanout_id] != NULL) {
-                        (void)henge_gpu_swapchain_resize(w->swapchains[scanout_id], rw, rh, false);
+#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_ANGLE_EGL
+                        bool dims_changed = false;
+                        for (uint32_t bi = 0U; bi < HENGE_GPU_SWAPCHAIN_SLOTS; bi++) {
+                            HengeAngleSurfaceBinding *sb = &w->surface_bindings[scanout_id][bi];
+                            if (sb->iosurface_ref != NULL &&
+                                (sb->width != rw || sb->height != rh)) {
+                                dims_changed = true;
+                                break;
+                            }
+                        }
+                        if (dims_changed) {
+                            angle_release_scanout_bindings(w, scanout_id);
+                        }
+#endif
+                        if (henge_gpu_swapchain_resize(w->swapchains[scanout_id], rw, rh, false) == 0) {
+                            uint32_t slot_idx = 0U;
+                            HengeGpuSwapchainSlot slot;
+                            if (henge_gpu_swapchain_acquire_back(w->swapchains[scanout_id], &slot_idx, &slot) == 0) {
+                                void *shared_ev = NULL;
+                                uint64_t sig = 0ULL;
+#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_ANGLE_EGL
+                                if (angle_blit_scanout_to_iosurface(w, scanout_id, slot_idx, res_id, &slot, &shared_ev, &sig)) {
+                                    (void)henge_gpu_swapchain_publish(w->swapchains[scanout_id], slot_idx, shared_ev, sig, slot.is_srgb);
+                                }
+#else
+                                sig = ++w->swapchain_signal_seq;
+                                (void)henge_gpu_swapchain_publish(w->swapchains[scanout_id], slot_idx, shared_ev, sig, slot.is_srgb);
+#endif
+                            }
+                        }
                     }
                     if (scanout_id == 0U && w->on_display_event != NULL) {
                         w->on_display_event(w->callback_opaque, 0U, false, true);

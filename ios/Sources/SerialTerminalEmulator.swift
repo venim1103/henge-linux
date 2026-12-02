@@ -1273,21 +1273,10 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
                     // Catch up any output buffered while on Display tab without
                     // firing stale DSR/DA replies into a live login prompt.
                     drainSerial(suppressReplies: true)
-                    DispatchQueue.main.async { [weak self] in
-                        self?.syncKeyboardResponder()
-                    }
+                    scheduleSyncResponderState()
                 } else {
                     stopPolling()
-                    if keyboardProxy.isFirstResponder {
-                        isProgrammaticResponderChange = true
-                        _ = keyboardProxy.resignFirstResponder()
-                        isProgrammaticResponderChange = false
-                    }
-                    if isFirstResponder {
-                        isProgrammaticResponderChange = true
-                        _ = resignFirstResponder()
-                        isProgrammaticResponderChange = false
-                    }
+                    scheduleSyncResponderState()
                     setNeedsDisplay()
                 }
             }
@@ -1297,7 +1286,7 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
     var wantsSoftwareKeyboard: Bool = false {
         didSet {
             guard oldValue != wantsSoftwareKeyboard else { return }
-            syncKeyboardResponder()
+            scheduleSyncResponderState()
         }
     }
 
@@ -1316,6 +1305,7 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
     private var cellWidth: CGFloat = 6.3
     private var cellHeight: CGFloat = 13.0
     private var isProgrammaticResponderChange = false
+    private var responderSyncScheduled = false
     private let insetX: CGFloat = 6
     private let insetY: CGFloat = 6
 
@@ -1427,9 +1417,7 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
                 startPollingIfNeeded()
                 drainSerial(suppressReplies: true)
             }
-            DispatchQueue.main.async { [weak self] in
-                self?.syncKeyboardResponder()
-            }
+            scheduleSyncResponderState()
         } else {
             stopPolling()
         }
@@ -1565,8 +1553,37 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
         sendBytes(Data("\u{1B}[<\(button);\(col);\(row)\(suffix)".utf8))
     }
 
+    private func scheduleSyncResponderState() {
+        guard !responderSyncScheduled else { return }
+        responderSyncScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.responderSyncScheduled = false
+            self.syncKeyboardResponder()
+        }
+    }
+
     private func syncKeyboardResponder() {
-        guard window != nil, isActiveTab else { return }
+        guard window != nil else { return }
+        if !isActiveTab {
+            var changed = false
+            if keyboardProxy.isFirstResponder {
+                isProgrammaticResponderChange = true
+                _ = keyboardProxy.resignFirstResponder()
+                isProgrammaticResponderChange = false
+                changed = true
+            }
+            if isFirstResponder {
+                isProgrammaticResponderChange = true
+                _ = resignFirstResponder()
+                isProgrammaticResponderChange = false
+                changed = true
+            }
+            if changed {
+                setNeedsDisplay()
+            }
+            return
+        }
         if wantsSoftwareKeyboard {
             if !keyboardProxy.isFirstResponder {
                 isProgrammaticResponderChange = true
