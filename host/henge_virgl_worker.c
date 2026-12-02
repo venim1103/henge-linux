@@ -626,10 +626,11 @@ static bool angle_init_metal_egl(HengeVirglWorker *w) {
     glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max_samples);
     while (glGetError() != GL_NO_ERROR) {}
 
+    const char *gl_ven = (const char *)glGetString(GL_VENDOR);
     const char *gl_ver = (const char *)glGetString(GL_VERSION);
     const char *gl_ren = (const char *)glGetString(GL_RENDERER);
-    fprintf(stderr, "virgl-worker: ANGLE EGL %d.%d ready: GL_VERSION='%s' GL_RENDERER='%s' (border_clamp=%d mirror_clamp=%d ubos=%d/%d ubo_sz=%d samples=%d dbg=%d)\n",
-            (int)major, (int)minor, gl_ver ? gl_ver : "?", gl_ren ? gl_ren : "?",
+    fprintf(stderr, "virgl-worker: ANGLE EGL %d.%d ready: GL_VENDOR='%s' GL_VERSION='%s' GL_RENDERER='%s' (border_clamp=%d mirror_clamp=%d ubos=%d/%d ubo_sz=%d samples=%d dbg=%d)\n",
+            (int)major, (int)minor, gl_ven ? gl_ven : "?", gl_ver ? gl_ver : "?", gl_ren ? gl_ren : "?",
             w->egl_supports_border_clamp ? 1 : 0, w->egl_supports_mirror_clamp ? 1 : 0,
             (int)max_vs_ubos, (int)max_fs_ubos, (int)max_ubo_sz, (int)max_samples,
             (w->gl_debug_msg_cb != NULL) ? 1 : 0);
@@ -1679,6 +1680,10 @@ static void *virgl_worker_thread_main(void *arg) {
 #if HENGE_WORKER_HAS_ANGLE_EGL
         bool egl_ok = angle_init_metal_egl(w);
         if (egl_ok) {
+            /* Enable virglrenderer's use_integer() shader path on ANGLE Metal so
+             * glVertexAttribIPointer (e.g. R32_UINT / MTLAttributeFormatUInt) binds
+             * to uvec4/ivec4 shader inputs instead of float4 (which Metal rejects). */
+            (void)setenv("VIRGL_USE_INTEGER", "1", 0);
             w->virgl_cbs.create_gl_context = virgl_cb_create_gl_context;
             w->virgl_cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
             w->virgl_cbs.make_current = virgl_cb_make_current;
