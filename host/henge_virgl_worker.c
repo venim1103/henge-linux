@@ -74,10 +74,28 @@ struct virgl_box {
 #ifndef GL_BGRA_EXT
 #define GL_BGRA_EXT 0x80E1
 #endif
+#ifndef HENGE_GL_DEBUG_OUTPUT
+#define HENGE_GL_DEBUG_OUTPUT 0x92E0
+#endif
+#ifndef HENGE_GL_DEBUG_TYPE_ERROR
+#define HENGE_GL_DEBUG_TYPE_ERROR 0x824C
+#endif
+#ifndef HENGE_GL_DEBUG_SEVERITY_HIGH
+#define HENGE_GL_DEBUG_SEVERITY_HIGH 0x9146
+#endif
 typedef void (*HengeEglSetBlobCacheFuncsFn)(EGLDisplay dpy,
                                             EGLSetBlobFuncANDROID set,
                                             EGLGetBlobFuncANDROID get);
 typedef void *(*HengeEglCopyMetalSharedEventFn)(EGLDisplay dpy, EGLSync sync);
+typedef void (*HengeGlDebugProc)(GLenum source,
+                                 GLenum type,
+                                 GLuint id,
+                                 GLenum severity,
+                                 GLsizei length,
+                                 const GLchar *message,
+                                 const void *userParam);
+typedef void (*HengeGlDebugMessageCallbackFn)(HengeGlDebugProc callback,
+                                              const void *userParam);
 
 typedef struct {
     void      *iosurface_ref;
@@ -182,6 +200,7 @@ struct HengeVirglWorker {
     uint32_t                 logged_blit;
     uint32_t                 logged_sanitized;
     uint32_t                 logged_caps_sanitized;
+    uint32_t                 logged_gl_debug;
 
     /* Zero-copy double-buffered IOSurface swapchains per scanout. */
     HengeGpuSwapchain       *swapchains[HENGE_VIRTIO_GPU_MAX_SCANOUTS];
@@ -201,6 +220,7 @@ struct HengeVirglWorker {
     bool                     egl_supports_border_clamp;
     bool                     egl_supports_mirror_clamp;
     HengeEglCopyMetalSharedEventFn egl_copy_shared_event;
+    HengeGlDebugMessageCallbackFn  gl_debug_msg_cb;
     HengeAngleSurfaceBinding surface_bindings[HENGE_VIRTIO_GPU_MAX_SCANOUTS][HENGE_GPU_SWAPCHAIN_SLOTS];
 #endif
 };
@@ -375,6 +395,41 @@ static EGLsizeiANDROID henge_egl_blob_get(const void *key, EGLsizeiANDROID key_s
         key, (size_t)key_size, value, (value_size > 0) ? (size_t)value_size : 0U);
 }
 
+static void henge_angle_debug_cb(GLenum source,
+                                 GLenum type,
+                                 GLuint id,
+                                 GLenum severity,
+                                 GLsizei length,
+                                 const GLchar *message,
+                                 const void *userParam) {
+    (void)source;
+    (void)length;
+    if (type != HENGE_GL_DEBUG_TYPE_ERROR && severity != HENGE_GL_DEBUG_SEVERITY_HIGH) {
+        return;
+    }
+    HengeVirglWorker *w = (HengeVirglWorker *)userParam;
+    if (w != NULL) {
+        if (w->logged_gl_debug >= 24U) {
+            return;
+        }
+        w->logged_gl_debug++;
+    }
+    fprintf(stderr, "virgl-worker: ANGLE GL debug (type=0x%x id=0x%x sev=0x%x): %s\n",
+            (unsigned)type, (unsigned)id, (unsigned)severity,
+            (message != NULL) ? message : "(null)");
+}
+
+static void angle_enable_debug_current(HengeVirglWorker *w) {
+    if (w == NULL || w->gl_debug_msg_cb == NULL) {
+        return;
+    }
+    if (!glIsEnabled(HENGE_GL_DEBUG_OUTPUT)) {
+        glEnable(HENGE_GL_DEBUG_OUTPUT);
+        w->gl_debug_msg_cb(henge_angle_debug_cb, w);
+        while (glGetError() != GL_NO_ERROR) {}
+    }
+}
+
 static void angle_release_surface_binding(HengeVirglWorker *w, HengeAngleSurfaceBinding *b) {
     if (w == NULL || b == NULL) {
         return;
@@ -540,6 +595,13 @@ static bool angle_init_metal_egl(HengeVirglWorker *w) {
     w->egl_dummy_surf = dummy;
     w->egl_copy_shared_event =
         (HengeEglCopyMetalSharedEventFn)eglGetProcAddress("eglCopyMetalSharedEventANGLE");
+    w->gl_debug_msg_cb =
+        (HengeGlDebugMessageCallbackFn)eglGetProcAddress("glDebugMessageCallbackKHR");
+    if (w->gl_debug_msg_cb == NULL) {
+        w->gl_debug_msg_cb =
+            (HengeGlDebugMessageCallbackFn)eglGetProcAddress("glDebugMessageCallback");
+    }
+    angle_enable_debug_current(w);
 
     /* Empirically probe ANGLE ES 3.0 sampler wrap-mode support so virgl_renderer_submit_cmd()
      * never triggers GL_INVALID_ENUM (1280) on PIPE_TEX_WRAP_CLAMP_TO_BORDER / MIRROR_CLAMP. */
@@ -557,11 +619,20 @@ static bool angle_init_metal_egl(HengeVirglWorker *w) {
     while (glGetError() != GL_NO_ERROR) {}
     glDeleteSamplers(1, &probe_sampler);
 
+    GLint max_vs_ubos = 0, max_fs_ubos = 0, max_ubo_sz = 0, max_samples = 0;
+    glGetIntegerv(0x8A2B /* GL_MAX_VERTEX_UNIFORM_BLOCKS */, &max_vs_ubos);
+    glGetIntegerv(0x8A2D /* GL_MAX_FRAGMENT_UNIFORM_BLOCKS */, &max_fs_ubos);
+    glGetIntegerv(0x8A30 /* GL_MAX_UNIFORM_BLOCK_SIZE */, &max_ubo_sz);
+    glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max_samples);
+    while (glGetError() != GL_NO_ERROR) {}
+
     const char *gl_ver = (const char *)glGetString(GL_VERSION);
     const char *gl_ren = (const char *)glGetString(GL_RENDERER);
-    fprintf(stderr, "virgl-worker: ANGLE EGL %d.%d ready: GL_VERSION='%s' GL_RENDERER='%s' (border_clamp=%d mirror_clamp=%d)\n",
+    fprintf(stderr, "virgl-worker: ANGLE EGL %d.%d ready: GL_VERSION='%s' GL_RENDERER='%s' (border_clamp=%d mirror_clamp=%d ubos=%d/%d ubo_sz=%d samples=%d dbg=%d)\n",
             (int)major, (int)minor, gl_ver ? gl_ver : "?", gl_ren ? gl_ren : "?",
-            w->egl_supports_border_clamp ? 1 : 0, w->egl_supports_mirror_clamp ? 1 : 0);
+            w->egl_supports_border_clamp ? 1 : 0, w->egl_supports_mirror_clamp ? 1 : 0,
+            (int)max_vs_ubos, (int)max_fs_ubos, (int)max_ubo_sz, (int)max_samples,
+            (w->gl_debug_msg_cb != NULL) ? 1 : 0);
     return true;
 }
 
@@ -636,7 +707,13 @@ static int virgl_cb_make_current(void *cookie, int scanout_idx, virgl_renderer_g
     }
     EGLContext egl_ctx = (ctx != NULL) ? (EGLContext)ctx : w->egl_root_ctx;
     EGLSurface surf = (egl_ctx != EGL_NO_CONTEXT) ? w->egl_dummy_surf : EGL_NO_SURFACE;
-    return eglMakeCurrent(w->egl_dpy, surf, surf, egl_ctx) ? 0 : -1;
+    if (!eglMakeCurrent(w->egl_dpy, surf, surf, egl_ctx)) {
+        return -1;
+    }
+    if (egl_ctx != EGL_NO_CONTEXT) {
+        angle_enable_debug_current(w);
+    }
+    return 0;
 }
 
 static bool angle_blit_scanout_to_iosurface(HengeVirglWorker *w,
@@ -1017,13 +1094,21 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                     if (w->virgl_initialized && max_size > 0U) {
                         virgl_renderer_fill_caps(capset_id, capset_ver, heap_resp + 24U);
 #if HENGE_WORKER_HAS_ANGLE_EGL
-                        if (henge_virgl_sanitize_caps(heap_resp + 24U, (size_t)max_size) &&
-                            w->logged_caps_sanitized < 2U) {
+                        uint32_t orig_dual = (max_size >= 308U) ? read_le32(heap_resp + 24U + 276U) : 0U;
+                        uint32_t orig_ubos = (max_size >= 308U) ? read_le32(heap_resp + 24U + 296U) : 0U;
+                        bool caps_mod = henge_virgl_sanitize_caps(heap_resp + 24U, (size_t)max_size);
+                        if (w->logged_caps_sanitized < 2U && max_size >= 308U) {
                             w->logged_caps_sanitized++;
+                            uint32_t bset = read_le32(heap_resp + 24U + 260U);
                             uint32_t glsl_lvl = read_le32(heap_resp + 24U + 264U);
+                            uint32_t max_so = read_le32(heap_resp + 24U + 272U);
+                            uint32_t new_dual = read_le32(heap_resp + 24U + 276U);
                             uint32_t max_rt = read_le32(heap_resp + 24U + 280U);
-                            fprintf(stderr, "virgl-worker: disabled dual-source blend cap for ANGLE ES 3.0 (capset=%u size=%u glsl=%u max_rt=%u)\n",
-                                    capset_id, max_size, glsl_lvl, max_rt);
+                            uint32_t max_smp = read_le32(heap_resp + 24U + 284U);
+                            uint32_t new_ubos = read_le32(heap_resp + 24U + 296U);
+                            fprintf(stderr, "virgl-worker: capset=%u size=%u mod=%d glsl=%u bset=0x%08x rt=%u smp=%u so=%u dual=%u->%u ubos=%u->%u\n",
+                                    capset_id, max_size, caps_mod ? 1 : 0, glsl_lvl, bset,
+                                    max_rt, max_smp, max_so, orig_dual, new_dual, orig_ubos, new_ubos);
                         }
 #endif
                     }
@@ -1407,6 +1492,7 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                                         uint32_t off = 0U;
                                         uint32_t seen = 0U;
                                         uint32_t printed = 0U;
+                                        uint32_t printed_draws = 0U;
                                         uint32_t prev_off = 0U;
                                         uint32_t prev_h = 0U;
                                         while (off < ndw) {
@@ -1419,8 +1505,11 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                                                         off, seen, h, ccmd, cobj, clen, ndw);
                                                 break;
                                             }
-                                            if (printed < 12U && (ccmd == 1U || ccmd == 8U || ccmd == 45U || seen < 3U)) {
-                                                if ((ccmd == 1U || ccmd == 8U || ccmd == 45U) && seen > 0U) {
+                                            bool is_draw = (ccmd == 8U);
+                                            bool want_print = (is_draw && printed_draws < 4U) ||
+                                                              (printed < 10U && (ccmd == 1U || seen < 2U));
+                                            if (want_print) {
+                                                if ((ccmd == 1U || is_draw) && seen > 0U) {
                                                     fprintf(stderr, "virgl-worker:   [prev off=%u] hdr=0x%08x (cmd=%u obj=%u len=%u)\n",
                                                             prev_off, prev_h, prev_h & 0xFFU, (prev_h >> 8) & 0xFFU, prev_h >> 16);
                                                 }
@@ -1431,7 +1520,11 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                                                     fprintf(stderr, " w%u=0x%08x", k, aligned_cmd[off + k]);
                                                 }
                                                 fprintf(stderr, "\n");
-                                                printed++;
+                                                if (is_draw) {
+                                                    printed_draws++;
+                                                } else {
+                                                    printed++;
+                                                }
                                             }
                                             prev_off = off;
                                             prev_h = h;
@@ -2099,25 +2192,49 @@ bool henge_virgl_sanitize_caps(void *caps_buf, size_t caps_len) {
      * VIRGL2 v2 [1408B] capsets):
      *   dword  0: max_version
      *   dwords 1..64: sampler/render/depthstencil/vertexbuffer format bitmasks (4 * 16)
-     *   dword 65: virgl_caps_bool_set1 bset
+     *   dword 65: virgl_caps_bool_set1 bset (offset 260)
      *   dword 66: glsl_level (offset 264)
      *   dword 67: max_texture_array_layers (offset 268)
      *   dword 68: max_streamout_buffers (offset 272)
      *   dword 69: max_dual_source_render_targets (offset 276)
      *   dword 70: max_render_targets (offset 280)
+     *   dword 71: max_samples (offset 284)
+     *   dword 72: prim_mask (offset 288)
+     *   dword 73: max_tbo_size (offset 292)
+     *   dword 74: max_uniform_blocks (offset 296)
+     *   dword 75: max_viewports (offset 300)
+     *   dword 76: max_texture_gather_components (offset 304)
      */
-    const size_t kDualSrcOffset = 69U * 4U; /* 276 */
+    const size_t kGlslLevelOffset = 66U * 4U; /* 264 */
+    const size_t kDualSrcOffset = 69U * 4U;   /* 276 */
+    const size_t kMaxUboOffset = 74U * 4U;    /* 296 */
     if (caps_buf == NULL || caps_len < 308U) {
         return false;
     }
     uint8_t *bytes = (uint8_t *)caps_buf;
+    bool modified = false;
     uint32_t dual_src = read_le32(bytes + kDualSrcOffset);
-    if (dual_src == 0U) {
-        return false;
+    if (dual_src != 0U) {
+        uint32_t zero = 0U;
+        memcpy(bytes + kDualSrcOffset, &zero, sizeof(zero));
+        modified = true;
     }
-    uint32_t zero = 0U;
-    memcpy(bytes + kDualSrcOffset, &zero, sizeof(zero));
-    return true;
+    /*
+     * ANGLE Metal reports the ES 3.0 minimum of 12 uniform blocks per stage,
+     * which virglrenderer forwards as v1.max_uniform_blocks = 12 (max + 1 - 1).
+     * Guest Mesa Gallium reserves constant buffer slot 0 for default uniforms,
+     * leaving 11 UBO slots (< 12) and downgrading the guest from OpenGL ES 3.0
+     * to OpenGL ES 2.0 / OpenGL 2.1 with GL_MAX_UNIFORM_BLOCK_SIZE = 0.
+     * Raising 12 -> 13 restores 12 guest UBO slots and native OpenGL ES 3.0.
+     */
+    uint32_t glsl_level = read_le32(bytes + kGlslLevelOffset);
+    uint32_t max_ubos = read_le32(bytes + kMaxUboOffset);
+    if (glsl_level >= 130U && max_ubos == 12U) {
+        uint32_t lifted = 13U;
+        memcpy(bytes + kMaxUboOffset, &lifted, sizeof(lifted));
+        modified = true;
+    }
+    return modified;
 }
 
 static uint32_t sanitize_pipe_blend_factor(uint32_t factor) {

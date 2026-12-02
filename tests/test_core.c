@@ -1306,17 +1306,26 @@ static void test_virgl_async_worker(void) {
     HENGE_CHECK(sampler_stream[16] == 0x00031090U);
     HENGE_CHECK(sampler_stream[0] == 0x0003000aU && sampler_stream[3] == 0x00000005U);
 
-    /* 7. ES 3.0 VirGL dual-source blend capset & blend state sanitization (Ubuntu 26.04 Xorg Glamor). */
+    /* 7. ES 3.0 VirGL dual-source blend & UBO off-by-one capset sanitization (Ubuntu 26.04 Xorg / wgpu). */
     uint32_t capset_v1[77];
     memset(capset_v1, 0, sizeof(capset_v1));
     capset_v1[0] = 1U;
-    capset_v1[66] = 300U;
-    capset_v1[69] = 1U; /* max_dual_source_render_targets */
-    capset_v1[70] = 8U; /* max_render_targets */
+    capset_v1[66] = 130U;
+    capset_v1[69] = 1U;  /* max_dual_source_render_targets */
+    capset_v1[70] = 8U;  /* max_render_targets */
+    capset_v1[74] = 12U; /* max_uniform_blocks (ANGLE ES 3.0 off-by-one) */
     HENGE_CHECK(henge_virgl_sanitize_caps(capset_v1, 64U) == false);
     HENGE_CHECK(henge_virgl_sanitize_caps(capset_v1, sizeof(capset_v1)) == true);
-    HENGE_CHECK(capset_v1[69] == 0U && capset_v1[66] == 300U && capset_v1[70] == 8U);
+    HENGE_CHECK(capset_v1[69] == 0U && capset_v1[66] == 130U && capset_v1[70] == 8U && capset_v1[74] == 13U);
     HENGE_CHECK(henge_virgl_sanitize_caps(capset_v1, sizeof(capset_v1)) == false);
+    /* Values < 12 or low GLSL levels must not be lifted artificially. */
+    capset_v1[74] = 8U;
+    HENGE_CHECK(henge_virgl_sanitize_caps(capset_v1, sizeof(capset_v1)) == false);
+    HENGE_CHECK(capset_v1[74] == 8U);
+    capset_v1[66] = 120U;
+    capset_v1[74] = 12U;
+    HENGE_CHECK(henge_virgl_sanitize_caps(capset_v1, sizeof(capset_v1)) == false);
+    HENGE_CHECK(capset_v1[74] == 12U);
 
     uint32_t blend_stream[] = {
         0x000b0101U, 0x00000029U, 0x00000004U, 0x00000000U, /* CREATE_OBJECT BLEND len=11 */
