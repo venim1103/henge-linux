@@ -1544,6 +1544,14 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
             setNeedsDisplay()
         }
         HengeVMBridge.shared.sendSerialData(data)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
+            guard let self, self.isActiveTab else { return }
+            self.drainSerial()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+            guard let self, self.isActiveTab else { return }
+            self.drainSerial()
+        }
     }
 
     private func cellCoord(for point: CGPoint) -> (col: Int, row: Int) {
@@ -1988,11 +1996,23 @@ enum SerialTerminalCommand: Equatable {
     case paste(UUID, String)
     case copyScreen(UUID)
     case clear(UUID)
+
+    var id: UUID {
+        switch self {
+        case .sendSequence(let id, _),
+             .sendByte(let id, _),
+             .sendArrow(let id, _),
+             .paste(let id, _),
+             .copyScreen(let id),
+             .clear(let id):
+            return id
+        }
+    }
 }
 
 struct SerialTerminalRepresentable: UIViewRepresentable {
     final class Coordinator {
-        var lastCommandID: UUID?
+        var handledCommandIDs: Set<UUID> = []
     }
 
     var isActiveTab: Bool
@@ -2001,8 +2021,8 @@ struct SerialTerminalRepresentable: UIViewRepresentable {
     @Binding var stickyAlt: Bool
     @Binding var stickyShift: Bool
     var fontSize: CGFloat
-    var pendingCommand: SerialTerminalCommand?
-    var onCommandConsumed: () -> Void
+    var pendingCommands: [SerialTerminalCommand]
+    var onCommandsConsumed: (Set<UUID>) -> Void
     var onGridSizeChanged: (Int, Int) -> Void
     var onGuestSizeSynced: (Int, Int) -> Void
     var onAltScreenChanged: (Bool) -> Void
@@ -2059,19 +2079,13 @@ struct SerialTerminalRepresentable: UIViewRepresentable {
         uiView.stickyShift = stickyShift
         uiView.wantsSoftwareKeyboard = focusKeyboard && isActiveTab
 
-        if let cmd = pendingCommand {
-            let cmdID: UUID
-            switch cmd {
-            case .sendSequence(let id, _),
-                 .sendByte(let id, _),
-                 .sendArrow(let id, _),
-                 .paste(let id, _),
-                 .copyScreen(let id),
-                 .clear(let id):
-                cmdID = id
-            }
-            if context.coordinator.lastCommandID != cmdID {
-                context.coordinator.lastCommandID = cmdID
+        if !pendingCommands.isEmpty {
+            var consumedIDs: Set<UUID> = []
+            for cmd in pendingCommands {
+                let cmdID = cmd.id
+                guard !context.coordinator.handledCommandIDs.contains(cmdID) else { continue }
+                context.coordinator.handledCommandIDs.insert(cmdID)
+                consumedIDs.insert(cmdID)
                 switch cmd {
                 case .sendSequence(_, let seq):
                     uiView.sendSpecialSequence(seq)
@@ -2086,11 +2100,15 @@ struct SerialTerminalRepresentable: UIViewRepresentable {
                 case .clear:
                     uiView.clearTerminalDisplay()
                 }
-                let consumed = onCommandConsumed
+            }
+            if !consumedIDs.isEmpty {
+                let consumed = onCommandsConsumed
                 DispatchQueue.main.async {
-                    consumed()
+                    consumed(consumedIDs)
                 }
             }
+        } else if !context.coordinator.handledCommandIDs.isEmpty {
+            context.coordinator.handledCommandIDs.removeAll()
         }
     }
 

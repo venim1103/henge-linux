@@ -151,6 +151,8 @@ typedef struct {
     uint32_t width;      /* Preferred display width reported by GET_DISPLAY_INFO / GET_EDID */
     uint32_t height;     /* Preferred display height reported by GET_DISPLAY_INFO / GET_EDID */
     uint32_t refresh_hz; /* Preferred EDID refresh rate (30, 60, or 120 Hz) */
+    uint32_t scanout_x;  /* Active SET_SCANOUT rect X offset within resource */
+    uint32_t scanout_y;  /* Active SET_SCANOUT rect Y offset within resource */
     uint32_t scanout_w;  /* Active SET_SCANOUT rect width (0 = use resource width) */
     uint32_t scanout_h;  /* Active SET_SCANOUT rect height (0 = use resource height) */
     uint32_t resource_id;
@@ -312,6 +314,8 @@ void henge_virtio_gpu_reset(HengeVirtioGpuDevice *dev) {
     memset(dev->contexts, 0, sizeof(dev->contexts));
     for (size_t s = 0U; s < HENGE_VIRTIO_GPU_MAX_SCANOUTS; s++) {
         dev->scanouts[s].resource_id = 0U;
+        dev->scanouts[s].scanout_x = 0U;
+        dev->scanouts[s].scanout_y = 0U;
         dev->scanouts[s].scanout_w = 0U;
         dev->scanouts[s].scanout_h = 0U;
         dev->scanouts[s].force_full_dirty = false;
@@ -763,6 +767,96 @@ int henge_virtio_gpu_update_cursor(HengeVirtioGpuDevice *dev,
     return 0;
 }
 
+static HengeVirtioGpuRespType set_scanout_locked(HengeVirtioGpuDevice *dev,
+                                                 uint32_t scanout_id,
+                                                 uint32_t resource_id,
+                                                 uint32_t x,
+                                                 uint32_t y,
+                                                 uint32_t width,
+                                                 uint32_t height) {
+    if (scanout_id >= HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT;
+    }
+    if (resource_id != 0U && find_resource_locked(dev, resource_id) == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
+    }
+    uint32_t next_x = (resource_id != 0U) ? x : 0U;
+    uint32_t next_y = (resource_id != 0U) ? y : 0U;
+    uint32_t next_w = (resource_id != 0U) ? width : 0U;
+    uint32_t next_h = (resource_id != 0U) ? height : 0U;
+    bool changed = (dev->scanouts[scanout_id].resource_id != resource_id) ||
+                   (dev->scanouts[scanout_id].scanout_x != next_x) ||
+                   (dev->scanouts[scanout_id].scanout_y != next_y) ||
+                   (dev->scanouts[scanout_id].scanout_w != next_w) ||
+                   (dev->scanouts[scanout_id].scanout_h != next_h);
+    dev->scanouts[scanout_id].resource_id = resource_id;
+    dev->scanouts[scanout_id].scanout_x = next_x;
+    dev->scanouts[scanout_id].scanout_y = next_y;
+    dev->scanouts[scanout_id].scanout_w = next_w;
+    dev->scanouts[scanout_id].scanout_h = next_h;
+    if (changed && resource_id != 0U) {
+        dev->scanouts[scanout_id].force_full_dirty = true;
+    }
+    return HENGE_VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+static void clamp_scanout_rect_locked(const HengeGpuScanoutState *sc,
+                                      const HengeGpuResourceSlot *res,
+                                      uint32_t *out_x,
+                                      uint32_t *out_y,
+                                      uint32_t *out_w,
+                                      uint32_t *out_h) {
+    uint32_t rx = (sc->scanout_x < res->width) ? sc->scanout_x : 0U;
+    uint32_t ry = (sc->scanout_y < res->height) ? sc->scanout_y : 0U;
+    uint32_t max_w = res->width - rx;
+    uint32_t max_h = res->height - ry;
+    uint32_t rw = (sc->scanout_w > 0U && sc->scanout_w <= max_w) ? sc->scanout_w : max_w;
+    uint32_t rh = (sc->scanout_h > 0U && sc->scanout_h <= max_h) ? sc->scanout_h : max_h;
+    if (out_x != NULL) *out_x = rx;
+    if (out_y != NULL) *out_y = ry;
+    if (out_w != NULL) *out_w = rw;
+    if (out_h != NULL) *out_h = rh;
+}
+
+HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_rect(HengeVirtioGpuDevice *dev,
+                                                         uint32_t scanout_id,
+                                                         uint32_t resource_id,
+                                                         uint32_t x,
+                                                         uint32_t y,
+                                                         uint32_t width,
+                                                         uint32_t height) {
+    if (dev == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    pthread_mutex_lock(&dev->lock);
+    dev->cmd_count++;
+    HengeVirtioGpuRespType resp = set_scanout_locked(dev, scanout_id, resource_id, x, y, width, height);
+    pthread_mutex_unlock(&dev->lock);
+    return resp;
+}
+
+int henge_virtio_gpu_get_scanout_rect(const HengeVirtioGpuDevice *dev,
+                                      uint32_t scanout_id,
+                                      uint32_t *out_x,
+                                      uint32_t *out_y,
+                                      uint32_t *out_width,
+                                      uint32_t *out_height) {
+    if (dev == NULL || scanout_id >= HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
+        return -1;
+    }
+    HengeVirtioGpuDevice *mut = (HengeVirtioGpuDevice *)dev;
+    pthread_mutex_lock(&mut->lock);
+    HengeGpuScanoutState *sc = &mut->scanouts[scanout_id];
+    HengeGpuResourceSlot *res = find_resource_locked(mut, sc->resource_id);
+    if (res == NULL || res->width == 0U || res->height == 0U) {
+        pthread_mutex_unlock(&mut->lock);
+        return -1;
+    }
+    clamp_scanout_rect_locked(sc, res, out_x, out_y, out_width, out_height);
+    pthread_mutex_unlock(&mut->lock);
+    return 0;
+}
+
 int henge_virtio_gpu_get_scanout_frame(const HengeVirtioGpuDevice *dev,
                                        uint32_t scanout_id,
                                        const uint8_t **out_pixels,
@@ -781,10 +875,10 @@ int henge_virtio_gpu_get_scanout_frame(const HengeVirtioGpuDevice *dev,
         pthread_mutex_unlock(&mut->lock);
         return -1;
     }
-    uint32_t frame_w = (sc->scanout_w > 0U && sc->scanout_w <= res->width) ? sc->scanout_w : res->width;
-    uint32_t frame_h = (sc->scanout_h > 0U && sc->scanout_h <= res->height) ? sc->scanout_h : res->height;
+    uint32_t frame_x = 0U, frame_y = 0U, frame_w = 0U, frame_h = 0U;
+    clamp_scanout_rect_locked(sc, res, &frame_x, &frame_y, &frame_w, &frame_h);
     if (out_pixels != NULL) {
-        *out_pixels = res->pixels;
+        *out_pixels = res->pixels + (size_t)frame_y * (size_t)res->stride + (size_t)frame_x * 4U;
     }
     if (out_width != NULL) {
         *out_width = frame_w;
@@ -814,8 +908,8 @@ int henge_virtio_gpu_consume_scanout_dirty(HengeVirtioGpuDevice *dev,
         pthread_mutex_unlock(&dev->lock);
         return -1;
     }
-    uint32_t frame_w = (sc->scanout_w > 0U && sc->scanout_w <= res->width) ? sc->scanout_w : res->width;
-    uint32_t frame_h = (sc->scanout_h > 0U && sc->scanout_h <= res->height) ? sc->scanout_h : res->height;
+    uint32_t frame_x = 0U, frame_y = 0U, frame_w = 0U, frame_h = 0U;
+    clamp_scanout_rect_locked(sc, res, &frame_x, &frame_y, &frame_w, &frame_h);
     if (sc->force_full_dirty) {
         out_dirty->valid = true;
         out_dirty->full = true;
@@ -839,15 +933,19 @@ int henge_virtio_gpu_consume_scanout_dirty(HengeVirtioGpuDevice *dev,
         res->dirty_y0 = 0U;
         res->dirty_x1 = 0U;
         res->dirty_y1 = 0U;
-        if (x1 > frame_w) x1 = frame_w;
-        if (y1 > frame_h) y1 = frame_h;
+        uint32_t end_x = frame_x + frame_w;
+        uint32_t end_y = frame_y + frame_h;
+        if (x0 < frame_x) x0 = frame_x;
+        if (y0 < frame_y) y0 = frame_y;
+        if (x1 > end_x) x1 = end_x;
+        if (y1 > end_y) y1 = end_y;
         if (x0 < x1 && y0 < y1) {
             out_dirty->valid = true;
-            out_dirty->x = x0;
-            out_dirty->y = y0;
+            out_dirty->x = x0 - frame_x;
+            out_dirty->y = y0 - frame_y;
             out_dirty->width = x1 - x0;
             out_dirty->height = y1 - y0;
-            out_dirty->full = (x0 == 0U && y0 == 0U &&
+            out_dirty->full = (out_dirty->x == 0U && out_dirty->y == 0U &&
                                out_dirty->width == frame_w && out_dirty->height == frame_h);
         }
     }
@@ -1082,6 +1180,8 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
             for (size_t s = 0; s < HENGE_VIRTIO_GPU_MAX_SCANOUTS; s++) {
                 if (dev->scanouts[s].resource_id == resource_id) {
                     dev->scanouts[s].resource_id = 0U;
+                    dev->scanouts[s].scanout_x = 0U;
+                    dev->scanouts[s].scanout_y = 0U;
                     dev->scanouts[s].scanout_w = 0U;
                     dev->scanouts[s].scanout_h = 0U;
                     dev->scanouts[s].force_full_dirty = false;
@@ -1191,25 +1291,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
         }
 
         case HENGE_VIRTIO_GPU_CMD_SET_SCANOUT: {
-            if (scanout_id >= HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
-                resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT;
-                break;
-            }
-            if (resource_id != 0U && find_resource_locked(dev, resource_id) == NULL) {
-                resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
-                break;
-            }
-            uint32_t next_w = (resource_id != 0U) ? width : 0U;
-            uint32_t next_h = (resource_id != 0U) ? height : 0U;
-            bool changed = (dev->scanouts[scanout_id].resource_id != resource_id) ||
-                           (dev->scanouts[scanout_id].scanout_w != next_w) ||
-                           (dev->scanouts[scanout_id].scanout_h != next_h);
-            dev->scanouts[scanout_id].resource_id = resource_id;
-            dev->scanouts[scanout_id].scanout_w = next_w;
-            dev->scanouts[scanout_id].scanout_h = next_h;
-            if (changed && resource_id != 0U) {
-                dev->scanouts[scanout_id].force_full_dirty = true;
-            }
+            resp = set_scanout_locked(dev, scanout_id, resource_id, 0U, 0U, width, height);
             break;
         }
 

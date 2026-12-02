@@ -702,10 +702,17 @@ static bool angle_blit_scanout_to_iosurface(HengeVirglWorker *w,
         return false;
     }
 
-    GLint sw = (rinfo.width > 0U) ? (GLint)rinfo.width : (GLint)slot->width;
-    GLint sh = (rinfo.height > 0U) ? (GLint)rinfo.height : (GLint)slot->height;
+    uint32_t tex_w = (rinfo.width > 0U) ? rinfo.width : slot->width;
+    uint32_t tex_h = (rinfo.height > 0U) ? rinfo.height : slot->height;
+    uint32_t sx = 0U, sy = 0U, sw = tex_w, sh = tex_h;
+    if (henge_virtio_gpu_get_scanout_rect(w->gpu, scanout_id, &sx, &sy, &sw, &sh) == 0) {
+        if (sx >= tex_w) sx = 0U;
+        if (sy >= tex_h) sy = 0U;
+        if (sw == 0U || sw > tex_w - sx) sw = tex_w - sx;
+        if (sh == 0U || sh > tex_h - sy) sh = tex_h - sy;
+    }
     glDisable(GL_SCISSOR_TEST);
-    glBlitFramebuffer(0, 0, sw, sh,
+    glBlitFramebuffer((GLint)sx, (GLint)sy, (GLint)(sx + sw), (GLint)(sy + sh),
                       0, 0, (GLint)slot->width, (GLint)slot->height,
                       GL_COLOR_BUFFER_BIT, GL_LINEAR);
     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
@@ -1416,12 +1423,14 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             if (node->payload == NULL || node->payload_len < 24U) {
                 resp_type = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
             } else {
+                uint32_t rx = read_le32(node->payload + 0U);
+                uint32_t ry = read_le32(node->payload + 4U);
                 uint32_t rw = read_le32(node->payload + 8U);
                 uint32_t rh = read_le32(node->payload + 12U);
                 uint32_t scanout_id = read_le32(node->payload + 16U);
                 uint32_t res_id = read_le32(node->payload + 20U);
-                resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
-                    w->gpu, node->cmd_type, node->ctx_id, res_id, scanout_id, rw, rh, 0U, NULL, 0U);
+                resp_type = (uint32_t)henge_virtio_gpu_set_scanout_rect(
+                    w->gpu, scanout_id, res_id, rx, ry, rw, rh);
                 if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
                     scanout_id < HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
                     if (w->virgl_initialized && res_id != 0U && rw > 0U && rh > 0U &&

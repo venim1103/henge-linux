@@ -453,6 +453,26 @@ static void test_virtio_gpu_backends(void) {
     HENGE_CHECK(disp_w == 1280U && disp_h == 800U && disp_en);
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(gpu, 0U, &scan_px, &scan_w, &scan_h, &scan_stride) == 0);
     HENGE_CHECK(scan_px != NULL && scan_w == 4U && scan_h == 2U && scan_stride == 16U);
+
+    /* Non-zero (x, y) sub-rect SET_SCANOUT (e.g. dual-CRTC wide framebuffer crop) offsets pixels and clamps bounds. */
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_rect(gpu, 0U, 20U, 1U, 1U, 2U, 2U) ==
+                HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    uint32_t rect_x = 99U, rect_y = 99U, rect_w = 0U, rect_h = 0U;
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_rect(gpu, 0U, &rect_x, &rect_y, &rect_w, &rect_h) == 0);
+    HENGE_CHECK(rect_x == 1U && rect_y == 1U && rect_w == 2U && rect_h == 2U);
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(gpu, 0U, &scan_px, &scan_w, &scan_h, &scan_stride) == 0);
+    HENGE_CHECK(scan_px != NULL && scan_w == 2U && scan_h == 2U && scan_stride == 16U);
+    /* Cropped (0,0) points to resource pixel (1,1) = BGRA(0x33, 0x22, 0x11, 0xFF). */
+    HENGE_CHECK(scan_px[0] == 0x33U && scan_px[1] == 0x22U && scan_px[2] == 0x11U && scan_px[3] == 0xFFU);
+    /* Oversized sub-rect clamps cleanly to remaining resource extent. */
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_rect(gpu, 0U, 20U, 2U, 2U, 10U, 10U) ==
+                HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_rect(gpu, 0U, &rect_x, &rect_y, &rect_w, &rect_h) == 0);
+    HENGE_CHECK(rect_x == 2U && rect_y == 2U && rect_w == 2U && rect_h == 2U);
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(gpu, 0U, &scan_px, &scan_w, &scan_h, &scan_stride) == 0);
+    /* Cropped (0,0) points to resource pixel (2,2) = BGRA(0xCC, 0xBB, 0xAA, 0xEE). */
+    HENGE_CHECK(scan_px[0] == 0xCCU && scan_px[1] == 0xBBU && scan_px[2] == 0xAAU && scan_px[3] == 0xEEU);
+
     HENGE_CHECK(henge_virtio_gpu_process_ctrl(
         gpu, HENGE_VIRTIO_GPU_CMD_SET_SCANOUT, 0U, 20U, 0U, 4U, 4U, 0U, NULL, 0U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);

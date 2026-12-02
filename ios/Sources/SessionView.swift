@@ -999,6 +999,18 @@ private struct MouseHoldButton: View {
     }
 }
 
+/// Reference-type press deduplicator shared by `HidHoldKeyButton` and
+/// `TermRepeatKeyButton` so quick taps inside `ScrollView` never double-fire
+/// across `Button`'s action closure and `.onChange(of: configuration.isPressed)`.
+@MainActor
+private final class HoldKeyPressTracker {
+    var isPressed: Bool = false
+    var didFireOnPress: Bool = false
+    var lastPressFireTime: CFAbsoluteTime = 0
+    var lastButtonActionTime: CFAbsoluteTime = 0
+    var resetTask: Task<Void, Never>?
+}
+
 /// Hold-capable HID key button that preserves horizontal ScrollView gestures:
 /// emits an immediate 20 ms key pulse on press, and for repeatable keys (arrows,
 /// Backspace, Delete, Tab, PageUp/Down, etc.) drives host-paced repeat pulses
@@ -1013,17 +1025,21 @@ private struct HidHoldKeyButton: View {
     var fillContainer: Bool = false
     let onRelease: () -> Void
 
-    @State private var didHandlePress: Bool = false
+    @State private var tracker = HoldKeyPressTracker()
 
     var body: some View {
         Button {
-            if !didHandlePress {
+            let now = CFAbsoluteTimeGetCurrent()
+            tracker.resetTask?.cancel()
+            tracker.resetTask = nil
+            if !tracker.didFireOnPress && (now - tracker.lastPressFireTime) >= 0.045 {
+                tracker.lastButtonActionTime = now
                 HengeVMBridge.shared.tapHidKeyUsage(usage)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
                     onRelease()
                 }
             }
-            didHandlePress = false
+            tracker.didFireOnPress = false
         } label: {
             Text(label)
         }
@@ -1033,7 +1049,7 @@ private struct HidHoldKeyButton: View {
                 repeatable: repeatable,
                 compact: compact,
                 fillContainer: fillContainer,
-                didHandlePress: $didHandlePress,
+                tracker: tracker,
                 onRelease: onRelease
             )
         )
@@ -1045,7 +1061,7 @@ private struct HidHoldKeyButtonStyle: ButtonStyle {
     let repeatable: Bool
     let compact: Bool
     let fillContainer: Bool
-    @Binding var didHandlePress: Bool
+    let tracker: HoldKeyPressTracker
     let onRelease: () -> Void
 
     func makeBody(configuration: Configuration) -> some View {
@@ -1055,7 +1071,7 @@ private struct HidHoldKeyButtonStyle: ButtonStyle {
             repeatable: repeatable,
             compact: compact,
             fillContainer: fillContainer,
-            didHandlePress: $didHandlePress,
+            tracker: tracker,
             onRelease: onRelease
         )
     }
@@ -1067,10 +1083,9 @@ private struct HidHoldKeyBody: View {
     let repeatable: Bool
     let compact: Bool
     let fillContainer: Bool
-    @Binding var didHandlePress: Bool
+    let tracker: HoldKeyPressTracker
     let onRelease: () -> Void
 
-    @State private var isHeld: Bool = false
     @State private var repeatTask: Task<Void, Never>?
 
     private static let pulseDwellNs: UInt64 = 20_000_000     // 20 ms key-down pulse (< 250 ms guest EV_REP)
@@ -1092,30 +1107,52 @@ private struct HidHoldKeyBody: View {
             .foregroundStyle(configuration.isPressed ? .white : .primary)
             .onChange(of: configuration.isPressed) { _, pressed in
                 if pressed {
-                    guard !isHeld else { return }
-                    isHeld = true
-                    didHandlePress = true
-                    startRepeatLoop()
-                } else if isHeld {
+                    guard !tracker.isPressed else { return }
+                    tracker.isPressed = true
+                    tracker.resetTask?.cancel()
+                    tracker.resetTask = nil
+                    let now = CFAbsoluteTimeGetCurrent()
+                    tracker.didFireOnPress = true
+                    let emitInitial = (now - tracker.lastButtonActionTime) >= 0.045
+                    if emitInitial {
+                        tracker.lastPressFireTime = now
+                    }
+                    startRepeatLoop(emitInitialPulse: emitInitial)
+                } else if tracker.isPressed {
+                    tracker.isPressed = false
                     stopRepeatLoop(notifyRelease: true)
+                    let t = tracker
+                    t.resetTask?.cancel()
+                    t.resetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 30_000_000)
+                        if !Task.isCancelled && !t.isPressed {
+                            t.didFireOnPress = false
+                        }
+                    }
                 }
             }
             .onDisappear {
-                if isHeld {
+                tracker.resetTask?.cancel()
+                tracker.resetTask = nil
+                tracker.didFireOnPress = false
+                if tracker.isPressed {
+                    tracker.isPressed = false
                     stopRepeatLoop(notifyRelease: false)
                 }
             }
     }
 
-    private func startRepeatLoop() {
+    private func startRepeatLoop(emitInitialPulse: Bool) {
         repeatTask?.cancel()
         let keyUsage = usage
         let shouldRepeat = repeatable
-        // Emit initial key-down synchronously so quick taps never get dropped if
-        // SwiftUI toggles isPressed false before the async Task starts executing.
-        HengeVMBridge.shared.sendHidKeyUsage(keyUsage, pressed: true)
+        if emitInitialPulse {
+            // Emit initial key-down synchronously so quick taps never get dropped if
+            // SwiftUI toggles isPressed false before the async Task starts executing.
+            HengeVMBridge.shared.sendHidKeyUsage(keyUsage, pressed: true)
+        }
         repeatTask = Task { @MainActor in
-            var keyDown = true
+            var keyDown = emitInitialPulse
             defer {
                 if keyDown {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.025) {
@@ -1124,13 +1161,15 @@ private struct HidHoldKeyBody: View {
                 }
             }
 
-            do {
-                try await Task.sleep(nanoseconds: Self.pulseDwellNs)
-            } catch {
-                return
+            if emitInitialPulse {
+                do {
+                    try await Task.sleep(nanoseconds: Self.pulseDwellNs)
+                } catch {
+                    return
+                }
+                HengeVMBridge.shared.sendHidKeyUsage(keyUsage, pressed: false)
+                keyDown = false
             }
-            HengeVMBridge.shared.sendHidKeyUsage(keyUsage, pressed: false)
-            keyDown = false
 
             guard shouldRepeat, !Task.isCancelled else { return }
 
@@ -1160,7 +1199,6 @@ private struct HidHoldKeyBody: View {
     }
 
     private func stopRepeatLoop(notifyRelease: Bool) {
-        isHeld = false
         repeatTask?.cancel()
         repeatTask = nil
         if notifyRelease {
@@ -2293,37 +2331,40 @@ private struct TermRepeatKeyButton: View {
     let label: String
     let action: () -> Void
 
-    @State private var didHandlePress: Bool = false
+    @State private var tracker = HoldKeyPressTracker()
 
     var body: some View {
         Button {
-            if !didHandlePress {
+            let now = CFAbsoluteTimeGetCurrent()
+            tracker.resetTask?.cancel()
+            tracker.resetTask = nil
+            if !tracker.didFireOnPress && (now - tracker.lastPressFireTime) >= 0.045 {
+                tracker.lastButtonActionTime = now
                 action()
             }
-            didHandlePress = false
+            tracker.didFireOnPress = false
         } label: {
             Text(label)
         }
-        .buttonStyle(TermRepeatKeyButtonStyle(didHandlePress: $didHandlePress, action: action))
+        .buttonStyle(TermRepeatKeyButtonStyle(tracker: tracker, action: action))
     }
 }
 
 private struct TermRepeatKeyButtonStyle: ButtonStyle {
-    @Binding var didHandlePress: Bool
+    let tracker: HoldKeyPressTracker
     let action: () -> Void
 
     func makeBody(configuration: Configuration) -> some View {
-        TermRepeatKeyBody(configuration: configuration, didHandlePress: $didHandlePress, action: action)
+        TermRepeatKeyBody(configuration: configuration, tracker: tracker, action: action)
     }
 }
 
 private struct TermRepeatKeyBody: View {
     let configuration: ButtonStyle.Configuration
-    @Binding var didHandlePress: Bool
+    let tracker: HoldKeyPressTracker
     let action: () -> Void
 
-    @State private var delayTask: DispatchWorkItem?
-    @State private var repeatTimer: Timer?
+    @State private var repeatTask: Task<Void, Never>?
 
     var body: some View {
         configuration.label
@@ -2337,38 +2378,61 @@ private struct TermRepeatKeyBody: View {
             .foregroundStyle(.primary)
             .onChange(of: configuration.isPressed) { _, pressed in
                 if pressed {
-                    didHandlePress = true
-                    action()
+                    guard !tracker.isPressed else { return }
+                    tracker.isPressed = true
+                    tracker.resetTask?.cancel()
+                    tracker.resetTask = nil
+                    let now = CFAbsoluteTimeGetCurrent()
+                    tracker.didFireOnPress = true
+                    if (now - tracker.lastButtonActionTime) >= 0.045 {
+                        tracker.lastPressFireTime = now
+                        action()
+                    }
                     startRepeat()
-                } else {
+                } else if tracker.isPressed {
+                    tracker.isPressed = false
                     stopRepeat()
+                    let t = tracker
+                    t.resetTask?.cancel()
+                    t.resetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 30_000_000)
+                        if !Task.isCancelled && !t.isPressed {
+                            t.didFireOnPress = false
+                        }
+                    }
                 }
             }
             .onDisappear {
+                tracker.isPressed = false
+                tracker.didFireOnPress = false
+                tracker.resetTask?.cancel()
+                tracker.resetTask = nil
                 stopRepeat()
             }
     }
 
     private func startRepeat() {
         stopRepeat()
-        let work = DispatchWorkItem {
-            let timer = Timer.scheduledTimer(withTimeInterval: 0.065, repeats: true) { _ in
-                Task { @MainActor in
-                    action()
+        repeatTask = Task { @MainActor in
+            do {
+                try await Task.sleep(nanoseconds: 350_000_000)
+            } catch {
+                return
+            }
+            while !Task.isCancelled {
+                action()
+                do {
+                    try await Task.sleep(nanoseconds: 65_000_000)
+                } catch {
+                    return
                 }
             }
-            RunLoop.main.add(timer, forMode: .common)
-            repeatTimer = timer
         }
-        delayTask = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     private func stopRepeat() {
-        delayTask?.cancel()
-        delayTask = nil
-        repeatTimer?.invalidate()
-        repeatTimer = nil
+        repeatTask?.cancel()
+        repeatTask = nil
     }
 }
 
@@ -2389,10 +2453,14 @@ private struct InteractiveSerialTerminalView: View {
     @State private var syncedCols: Int = 0
     @State private var syncedRows: Int = 0
     @State private var inAlternateScreen: Bool = false
-    @State private var pendingCommand: SerialTerminalCommand?
+    @State private var pendingCommands: [SerialTerminalCommand] = []
 
     private var needsSizeSync: Bool {
         syncedCols != gridCols || syncedRows != gridRows
+    }
+
+    private func enqueue(_ cmd: SerialTerminalCommand) {
+        pendingCommands.append(cmd)
     }
 
     var body: some View {
@@ -2404,9 +2472,9 @@ private struct InteractiveSerialTerminalView: View {
                 stickyAlt: $stickyAlt,
                 stickyShift: $stickyShift,
                 fontSize: CGFloat(fontSize),
-                pendingCommand: pendingCommand,
-                onCommandConsumed: {
-                    pendingCommand = nil
+                pendingCommands: pendingCommands,
+                onCommandsConsumed: { consumedIDs in
+                    pendingCommands.removeAll { consumedIDs.contains($0.id) }
                 },
                 onGridSizeChanged: { cols, rows in
                     gridCols = cols
@@ -2429,27 +2497,27 @@ private struct InteractiveSerialTerminalView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: compactBar ? 6 : 8) {
                         TermRepeatKeyButton(label: "PgUp") {
-                            pendingCommand = .sendSequence(UUID(), "\u{1B}[5~")
+                            enqueue(.sendSequence(UUID(), "\u{1B}[5~"))
                         }
                         TermRepeatKeyButton(label: "PgDn") {
-                            pendingCommand = .sendSequence(UUID(), "\u{1B}[6~")
+                            enqueue(.sendSequence(UUID(), "\u{1B}[6~"))
                         }
                         TermRepeatKeyButton(label: "Home") {
-                            pendingCommand = .sendSequence(UUID(), "\u{1B}[H")
+                            enqueue(.sendSequence(UUID(), "\u{1B}[H"))
                         }
                         TermRepeatKeyButton(label: "End") {
-                            pendingCommand = .sendSequence(UUID(), "\u{1B}[F")
+                            enqueue(.sendSequence(UUID(), "\u{1B}[F"))
                         }
                         termSeqButton("Ins", seq: "\u{1B}[2~")
                         TermRepeatKeyButton(label: "Del") {
-                            pendingCommand = .sendSequence(UUID(), "\u{1B}[3~")
+                            enqueue(.sendSequence(UUID(), "\u{1B}[3~"))
                         }
                         termModifierButton("Ctrl", isOn: $stickyCtrl)
                         termModifierButton("Shift", isOn: $stickyShift)
                         termModifierButton("Alt", isOn: $stickyAlt)
                         Button("Paste") {
                             if let clip = UIPasteboard.general.string, !clip.isEmpty {
-                                pendingCommand = .paste(UUID(), clip)
+                                enqueue(.paste(UUID(), clip))
                             }
                         }
                         .buttonStyle(.bordered)
@@ -2459,16 +2527,16 @@ private struct InteractiveSerialTerminalView: View {
                         termByteButton("^D", byte: 0x04)
                         termByteButton("^Z", byte: 0x1A)
                         TermRepeatKeyButton(label: "Esc") {
-                            pendingCommand = .sendByte(UUID(), 0x1B)
+                            enqueue(.sendByte(UUID(), 0x1B))
                         }
                         TermRepeatKeyButton(label: "Tab") {
-                            pendingCommand = .sendByte(UUID(), 0x09)
+                            enqueue(.sendByte(UUID(), 0x09))
                         }
                         TermRepeatKeyButton(label: "Bck") {
-                            pendingCommand = .sendByte(UUID(), 0x7F)
+                            enqueue(.sendByte(UUID(), 0x7F))
                         }
                         TermRepeatKeyButton(label: "Space") {
-                            pendingCommand = .sendByte(UUID(), 0x20)
+                            enqueue(.sendByte(UUID(), 0x20))
                         }
                         termArrowButton("↑", dir: "A")
                         termArrowButton("↓", dir: "B")
@@ -2496,10 +2564,10 @@ private struct InteractiveSerialTerminalView: View {
                         Button("Fit \(gridCols)×\(gridRows)") {
                             syncedCols = gridCols
                             syncedRows = gridRows
-                            pendingCommand = .sendSequence(
+                            enqueue(.sendSequence(
                                 UUID(),
                                 "unset LINES COLUMNS; export TERM=xterm-256color; stty rows \(gridRows) cols \(gridCols)\r"
-                            )
+                            ))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(compactBar ? .mini : .small)
@@ -2508,7 +2576,7 @@ private struct InteractiveSerialTerminalView: View {
                         .disabled(inAlternateScreen)
 
                         Button("Copy") {
-                            pendingCommand = .copyScreen(UUID())
+                            enqueue(.copyScreen(UUID()))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(compactBar ? .mini : .small)
@@ -2529,7 +2597,7 @@ private struct InteractiveSerialTerminalView: View {
                         .font(.caption.monospaced())
 
                         Button("Clear") {
-                            pendingCommand = .clear(UUID())
+                            enqueue(.clear(UUID()))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(compactBar ? .mini : .small)
@@ -2562,7 +2630,7 @@ private struct InteractiveSerialTerminalView: View {
 
     private func termByteButton(_ title: String, byte: UInt8) -> some View {
         Button(title) {
-            pendingCommand = .sendByte(UUID(), byte)
+            enqueue(.sendByte(UUID(), byte))
         }
         .buttonStyle(.bordered)
         .controlSize(compactBar ? .mini : .small)
@@ -2571,7 +2639,7 @@ private struct InteractiveSerialTerminalView: View {
 
     private func termSeqButton(_ title: String, seq: String) -> some View {
         Button(title) {
-            pendingCommand = .sendSequence(UUID(), seq)
+            enqueue(.sendSequence(UUID(), seq))
         }
         .buttonStyle(.bordered)
         .controlSize(compactBar ? .mini : .small)
@@ -2580,7 +2648,7 @@ private struct InteractiveSerialTerminalView: View {
 
     private func termArrowButton(_ title: String, dir: Character) -> some View {
         TermRepeatKeyButton(label: title) {
-            pendingCommand = .sendArrow(UUID(), dir)
+            enqueue(.sendArrow(UUID(), dir))
         }
     }
 }

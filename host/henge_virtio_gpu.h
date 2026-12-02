@@ -206,6 +206,23 @@ int henge_virtio_gpu_update_cursor(HengeVirtioGpuDevice *dev,
                                    uint32_t hot_y,
                                    bool move_only);
 
+/* Configure a scanout's active resource and source sub-rectangle (x, y, width, height). */
+HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_rect(HengeVirtioGpuDevice *dev,
+                                                         uint32_t scanout_id,
+                                                         uint32_t resource_id,
+                                                         uint32_t x,
+                                                         uint32_t y,
+                                                         uint32_t width,
+                                                         uint32_t height);
+
+/* Query the active scanout's clamped source sub-rectangle within its bound resource. */
+int henge_virtio_gpu_get_scanout_rect(const HengeVirtioGpuDevice *dev,
+                                      uint32_t scanout_id,
+                                      uint32_t *out_x,
+                                      uint32_t *out_y,
+                                      uint32_t *out_width,
+                                      uint32_t *out_height);
+
 /* Snapshot the active scanout's raw host BGRA8 pixel buffer pointer and geometry. */
 int henge_virtio_gpu_get_scanout_frame(const HengeVirtioGpuDevice *dev,
                                        uint32_t scanout_id,

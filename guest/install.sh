@@ -564,19 +564,83 @@ cat <<'EOF' > "$SBIN_DIR/henge-xorg-autodetect"
 set -eu
 
 mkdir -p /etc/profile.d
+VIRTIO_CARD=""
+for d in /sys/class/drm/card[0-9]*; do
+    [ -d "$d" ] || continue
+    case "$d" in
+        *-*) continue ;;
+    esac
+    card_name="$(basename "$d")"
+    if [ -L "$d/device/driver" ]; then
+        drv="$(basename "$(readlink -f "$d/device/driver" 2>/dev/null || true)")"
+        if [ "$drv" = "virtio_gpu" ] || [ "$drv" = "virtio-pci" ]; then
+            VIRTIO_CARD="/dev/dri/$card_name"
+            break
+        fi
+    fi
+    for vdir in "$d/device" "$d/device/.."; do
+        if [ -r "$vdir/vendor" ] && [ -r "$vdir/device" ]; then
+            ven="$(cat "$vdir/vendor" 2>/dev/null || true)"
+            devid="$(cat "$vdir/device" 2>/dev/null || true)"
+            if [ "$ven" = "0x1af4" ] && [ "$devid" = "0x1050" ]; then
+                VIRTIO_CARD="/dev/dri/$card_name"
+                break 2
+            fi
+        fi
+    done
+done
+
 if [ -e /dev/dri/renderD128 ]; then
-    cat <<'PEOF' > /etc/profile.d/henge-gpu.sh
+    cat <<PEOF > /etc/profile.d/henge-gpu.sh
 export WLR_RENDERER=gles2
 export WLR_NO_HARDWARE_CURSORS=0
+${VIRTIO_CARD:+export WLR_DRM_DEVICES="$VIRTIO_CARD"}
 PEOF
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
-        cat <<'XEOF' > /etc/X11/xorg.conf.d/20-henge-kms.conf
+        if [ -n "$VIRTIO_CARD" ]; then
+            cat <<XEOF > /etc/X11/xorg.conf.d/20-henge-kms.conf
+Section "ServerFlags"
+    Option "AutoAddGPU" "false"
+EndSection
+
+Section "Device"
+    Identifier "HengeVirGL"
+    Driver "modesetting"
+    Option "kmsdev" "${VIRTIO_CARD}"
+    Option "AccelMethod" "glamor"
+EndSection
+XEOF
+        else
+            cat <<'XEOF' > /etc/X11/xorg.conf.d/20-henge-kms.conf
 Section "Device"
     Identifier "HengeVirGL"
     Driver "modesetting"
     Option "AccelMethod" "glamor"
+EndSection
+XEOF
+        fi
+    fi
+elif [ -n "$VIRTIO_CARD" ]; then
+    cat <<PEOF > /etc/profile.d/henge-gpu.sh
+export WLR_RENDERER=pixman
+export WLR_NO_HARDWARE_CURSORS=0
+export WLR_DRM_DEVICES="${VIRTIO_CARD}"
+PEOF
+    if [ -d /etc/X11 ]; then
+        mkdir -p /etc/X11/xorg.conf.d
+        rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
+        cat <<XEOF > /etc/X11/xorg.conf.d/20-henge-kms.conf
+Section "ServerFlags"
+    Option "AutoAddGPU" "false"
+EndSection
+
+Section "Device"
+    Identifier "HengeKMS2D"
+    Driver "modesetting"
+    Option "kmsdev" "${VIRTIO_CARD}"
+    Option "AccelMethod" "none"
 EndSection
 XEOF
     fi

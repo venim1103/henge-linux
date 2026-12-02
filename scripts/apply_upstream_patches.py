@@ -1951,9 +1951,9 @@ static void vgpu_notify(HvVirtio *v, int q) {
         } else if (type == HENGE_VIRTIO_GPU_CMD_SET_SCANOUT) {
             uint32_t req[6] = {0};
             hv_virtq_read(v, &e, 24, req, sizeof req);
-            uint32_t rw = req[2], rh = req[3], scanout_id = req[4], res_id = req[5];
-            resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
-                g->gpu, type, ctx_id, res_id, scanout_id, rw, rh, 0u, NULL, 0u);
+            uint32_t rx = req[0], ry = req[1], rw = req[2], rh = req[3], scanout_id = req[4], res_id = req[5];
+            resp_type = (uint32_t)henge_virtio_gpu_set_scanout_rect(
+                g->gpu, scanout_id, res_id, rx, ry, rw, rh);
             if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && scanout_id == 0u) {
                 vgpu_sync_scanout0(g, 1);
                 static int logged_scanout = 0;
