@@ -415,18 +415,79 @@ def patch_virgl(virgl_root: Path) -> None:
             print(f"[gpu-patch] {fmt_file}: applied VIRGL_FORMAT_A8_UNORM swizzle fix")
 
     # 3. Pitfall #3: ensure ES 3.0 MAX_SAMPLES >= 4 on ANGLE Metal hosts (no hard clamp to 1)
+    # 4. ANGLE Metal ES 3.0 integer vertex attributes: force use_integer() == true and
+    #    populate v->signed_int_bitmask / v->unsigned_int_bitmask outside the GLES 3.1
+    #    feat_gles31_vertex_attrib_binding branch so Metal never sees MTLAttributeFormatUInt -> float4.
     for rend_file in virgl_root.rglob("vrend_renderer.c"):
         rtxt = rend_file.read_text(encoding="utf-8")
-        if "HENGE_ANGLE_MSAA_FIX" in rtxt:
-            continue
-        # Guard against UTM-style max_samples = 1 clamp if present
-        if "caps->v1.max_samples = 1;" in rtxt:
+        modified = False
+        if "HENGE_ANGLE_MSAA_FIX" not in rtxt and "caps->v1.max_samples = 1;" in rtxt:
             rtxt = rtxt.replace(
                 "caps->v1.max_samples = 1;",
                 "/* HENGE_ANGLE_MSAA_FIX: keep ES 3.0 minimum MAX_SAMPLES=4 for Chromium/WebGL2 */\n   if (caps->v1.max_samples < 4) caps->v1.max_samples = 4;",
             )
-            rend_file.write_text(rtxt, encoding="utf-8")
+            modified = True
             print(f"[gpu-patch] {rend_file}: lifted ANGLE max_samples floor to 4")
+
+        if "HENGE_ANGLE_INTEGER_FIX" not in rtxt:
+            m_int = re.search(r"static\s+bool\s+use_integer\s*\([^)]*\)\s*\{", rtxt)
+            if not m_int:
+                raise RuntimeError(f"Expected static bool use_integer(...) not found in {rend_file}")
+            brace_idx = m_int.end() - 1
+            depth = 0
+            end_idx = brace_idx
+            while end_idx < len(rtxt):
+                ch = rtxt[end_idx]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx += 1
+                        break
+                end_idx += 1
+            if depth != 0:
+                raise RuntimeError(f"Unbalanced braces while patching use_integer() in {rend_file}")
+            replacement_use_int = (
+                "static bool use_integer(void)\n"
+                "{\n"
+                "   /* HENGE_ANGLE_INTEGER_FIX: ANGLE Metal rejects MTLAttributeFormatUInt -> float4 */\n"
+                "   return true;\n"
+                "}"
+            )
+            rtxt = rtxt[: m_int.start()] + replacement_use_int + rtxt[end_idx:]
+
+            if "signed_int_bitmask" not in rtxt or "unsigned_int_bitmask" not in rtxt:
+                raise RuntimeError(f"Expected signed/unsigned_int_bitmask fields not found in {rend_file}")
+            m_ve = re.search(
+                r"([ \t]*ret_handle\s*=\s*vrend_renderer_object_insert\s*\([^;]*VIRGL_OBJECT_VERTEX_ELEMENTS\s*\)\s*;)",
+                rtxt,
+            )
+            if not m_ve:
+                raise RuntimeError(
+                    f"Expected VIRGL_OBJECT_VERTEX_ELEMENTS insert site not found in {rend_file}"
+                )
+            ve_inject = (
+                "   /* HENGE_ANGLE_INTEGER_FIX: populate integer vertex bitmasks on GLES 3.0 (!feat_gles31_vertex_attrib_binding) */\n"
+                "   if (vrend_state.use_integer) {\n"
+                "      for (uint32_t hi = 0; hi < num_elements && hi < 32; hi++) {\n"
+                "         if (util_format_is_pure_integer(elements[hi].src_format)) {\n"
+                "            if (util_format_is_pure_uint(elements[hi].src_format))\n"
+                "               v->unsigned_int_bitmask |= (1u << hi);\n"
+                "            else\n"
+                "               v->signed_int_bitmask |= (1u << hi);\n"
+                "         }\n"
+                "      }\n"
+                "   }\n"
+            )
+            rtxt = rtxt[: m_ve.start()] + ve_inject + rtxt[m_ve.start() :]
+            modified = True
+            print(
+                f"[gpu-patch] {rend_file}: patched use_integer() and ES 3.0 integer vertex attribute bitmasks"
+            )
+
+        if modified:
+            rend_file.write_text(rtxt, encoding="utf-8")
 
 
 def main() -> int:

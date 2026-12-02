@@ -1680,10 +1680,6 @@ static void *virgl_worker_thread_main(void *arg) {
 #if HENGE_WORKER_HAS_ANGLE_EGL
         bool egl_ok = angle_init_metal_egl(w);
         if (egl_ok) {
-            /* Enable virglrenderer's use_integer() shader path on ANGLE Metal so
-             * glVertexAttribIPointer (e.g. R32_UINT / MTLAttributeFormatUInt) binds
-             * to uvec4/ivec4 shader inputs instead of float4 (which Metal rejects). */
-            (void)setenv("VIRGL_USE_INTEGER", "1", 0);
             w->virgl_cbs.create_gl_context = virgl_cb_create_gl_context;
             w->virgl_cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
             w->virgl_cbs.make_current = virgl_cb_make_current;
