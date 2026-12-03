@@ -15,11 +15,19 @@
 #include <sys/uio.h>
 #include <time.h>
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#include <dlfcn.h>
+#endif
+
 #if defined(__has_include)
 #if __has_include(<virglrenderer.h>)
+#ifndef VIRGL_RENDERER_UNSTABLE_APIS
+#define VIRGL_RENDERER_UNSTABLE_APIS 1
+#endif
 #include <virglrenderer.h>
 #define HENGE_WORKER_HAS_VIRGL 1
-#if defined(VIRGL_RENDERER_UNSTABLE_APIS) && defined(VIRGL_RENDERER_CALLBACKS_VERSION) && (VIRGL_RENDERER_CALLBACKS_VERSION >= 3)
+#if defined(VIRGL_RENDERER_CALLBACKS_VERSION) && (VIRGL_RENDERER_CALLBACKS_VERSION >= 3)
 #define HENGE_WORKER_HAS_VIRGL_BLOBS 1
 #else
 #define HENGE_WORKER_HAS_VIRGL_BLOBS 0
@@ -2043,14 +2051,19 @@ static void *virgl_worker_thread_main(void *arg) {
         /* Keep all virglrenderer + ANGLE Metal GL calls strictly single-threaded on virgl_thread
          * (VIRGL_RENDERER_THREAD_SYNC spawns a second thread that collides on EGLSurface). */
         int flags = VIRGL_RENDERER_USE_GLES;
+        bool try_venus = false;
 #if HENGE_WORKER_HAS_VENUS
-        if (w->enable_venus) {
+        if (w->enable_venus && henge_venus_has_vulkan_runtime()) {
+            try_venus = true;
             flags |= VIRGL_RENDERER_VENUS;
 #if defined(VIRGL_RENDERER_NO_VIRGL)
             if (!w->enable_virgl) {
                 flags |= VIRGL_RENDERER_NO_VIRGL;
             }
 #endif
+        } else if (w->enable_venus) {
+            fprintf(stderr, "virgl-worker: MoltenVK.framework not loaded; Venus inactive (falling back to %s)\n",
+                    w->enable_virgl ? "VirGL 3D" : "2D KMS");
         }
 #endif
 #if HENGE_WORKER_HAS_ANGLE_EGL
@@ -2060,11 +2073,18 @@ static void *virgl_worker_thread_main(void *arg) {
             w->virgl_cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
             w->virgl_cbs.make_current = virgl_cb_make_current;
         }
-        if (egl_ok && virgl_renderer_init(w, flags, &w->virgl_cbs) == 0) {
-            virgl_ok = true;
+        int init_rc = egl_ok ? virgl_renderer_init(w, flags, &w->virgl_cbs) : -1;
 #if HENGE_WORKER_HAS_VENUS
-            venus_ok = w->enable_venus;
+        if (init_rc != 0 && try_venus && w->enable_virgl && egl_ok) {
+            fprintf(stderr, "virgl-worker: Venus init failed (rc=%d); retrying VirGL 3D without Venus\n", init_rc);
+            try_venus = false;
+            flags &= ~VIRGL_RENDERER_VENUS;
+            init_rc = virgl_renderer_init(w, flags, &w->virgl_cbs);
+        }
 #endif
+        if (init_rc == 0) {
+            virgl_ok = true;
+            venus_ok = try_venus;
             /* Arm GL_KHR_debug only after startup format/sampler probes complete so
              * ANGLE's per-context validation message budget is reserved for runtime errors. */
             if (w->enable_virgl) {
@@ -2081,9 +2101,7 @@ static void *virgl_worker_thread_main(void *arg) {
 #else
         if (virgl_renderer_init(w, flags, &w->virgl_cbs) == 0) {
             virgl_ok = true;
-#if HENGE_WORKER_HAS_VENUS
-            venus_ok = w->enable_venus;
-#endif
+            venus_ok = try_venus;
             fprintf(stderr, "virgl-worker: initialized libvirglrenderer on dedicated virgl_thread (flags=0x%x, venus=%d, vram=%u MiB)\n",
                     flags, venus_ok ? 1 : 0, w->vram_mib);
         } else {
@@ -2235,6 +2253,7 @@ HengeVirglWorker *henge_virgl_worker_create(const HengeVirglWorkerConfig *cfg) {
     w->enable_venus = cfg->enable_venus;
     w->defer_fences_for_test = cfg->defer_fences_for_test;
     w->vram_mib = (cfg->vram_mib >= 64U && cfg->vram_mib <= 2048U) ? cfg->vram_mib : 512U;
+    henge_venus_set_vram_cap_bytes((uint64_t)w->vram_mib * 1024ULL * 1024ULL);
     w->callback_opaque = cfg->callback_opaque;
     w->on_complete = cfg->on_complete;
     w->on_display_event = cfg->on_display_event;
@@ -2740,3 +2759,273 @@ void henge_virgl_notify_active_memory_pressure(void) {
     }
     pthread_mutex_unlock(&g_active_worker_mu);
 }
+
+/* ===================== Multi-Threaded Venus Lifecycle Gate & Vulkan Loader ===================== */
+
+static pthread_rwlock_t     g_venus_gate_rw = PTHREAD_RWLOCK_INITIALIZER;
+static pthread_mutex_t      g_venus_pause_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t       g_venus_pause_cv = PTHREAD_COND_INITIALIZER;
+static atomic_bool          g_venus_paused = false;
+static atomic_uint_fast64_t g_venus_vram_cap_bytes = (512ULL * 1024ULL * 1024ULL);
+
+#define HENGE_VENUS_MAX_VK_DEVICES 16U
+typedef int32_t (*HengeVkDeviceWaitIdleFn)(void *device);
+typedef struct {
+    void                   *device;
+    HengeVkDeviceWaitIdleFn wait_idle;
+} HengeTrackedVkDevice;
+
+static pthread_mutex_t      g_venus_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+static HengeTrackedVkDevice g_venus_devices[HENGE_VENUS_MAX_VK_DEVICES];
+
+static void venus_drain_tracked_devices(void) {
+    HengeTrackedVkDevice snap[HENGE_VENUS_MAX_VK_DEVICES];
+    pthread_mutex_lock(&g_venus_dev_mu);
+    memcpy(snap, g_venus_devices, sizeof(snap));
+    pthread_mutex_unlock(&g_venus_dev_mu);
+    for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+        if (snap[i].device != NULL && snap[i].wait_idle != NULL) {
+            (void)snap[i].wait_idle(snap[i].device);
+        }
+    }
+}
+
+void henge_venus_gate_pause(uint32_t timeout_ms) {
+    (void)timeout_ms;
+    pthread_mutex_lock(&g_venus_pause_mu);
+    atomic_store_explicit(&g_venus_paused, true, memory_order_release);
+    pthread_mutex_unlock(&g_venus_pause_mu);
+
+    /* Acquire exclusive write lock to guarantee all in-flight vkQueueSubmit* calls have returned. */
+    pthread_rwlock_wrlock(&g_venus_gate_rw);
+    venus_drain_tracked_devices();
+    pthread_rwlock_unlock(&g_venus_gate_rw);
+}
+
+void henge_venus_gate_resume(void) {
+    pthread_mutex_lock(&g_venus_pause_mu);
+    atomic_store_explicit(&g_venus_paused, false, memory_order_release);
+    pthread_cond_broadcast(&g_venus_pause_cv);
+    pthread_mutex_unlock(&g_venus_pause_mu);
+}
+
+bool henge_venus_gate_is_paused(void) {
+    return atomic_load_explicit(&g_venus_paused, memory_order_acquire);
+}
+
+void henge_venus_gate_begin_submit(void) {
+    for (;;) {
+        if (atomic_load_explicit(&g_venus_paused, memory_order_acquire)) {
+            pthread_mutex_lock(&g_venus_pause_mu);
+            while (atomic_load_explicit(&g_venus_paused, memory_order_acquire)) {
+                pthread_cond_wait(&g_venus_pause_cv, &g_venus_pause_mu);
+            }
+            pthread_mutex_unlock(&g_venus_pause_mu);
+        }
+        pthread_rwlock_rdlock(&g_venus_gate_rw);
+        if (!atomic_load_explicit(&g_venus_paused, memory_order_acquire)) {
+            return;
+        }
+        pthread_rwlock_unlock(&g_venus_gate_rw);
+    }
+}
+
+void henge_venus_gate_end_submit(void) {
+    pthread_rwlock_unlock(&g_venus_gate_rw);
+}
+
+void henge_venus_set_vram_cap_bytes(uint64_t vram_cap_bytes) {
+    atomic_store_explicit(&g_venus_vram_cap_bytes, vram_cap_bytes, memory_order_release);
+}
+
+uint64_t henge_venus_get_vram_cap_bytes(void) {
+    return atomic_load_explicit(&g_venus_vram_cap_bytes, memory_order_acquire);
+}
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+typedef void (*HengeVkVoidFn)(void);
+typedef HengeVkVoidFn (*HengeVkGetInstanceProcAddrFn)(void *instance, const char *pName);
+typedef HengeVkVoidFn (*HengeVkGetDeviceProcAddrFn)(void *device, const char *pName);
+typedef int32_t (*HengeVkQueueSubmitFn)(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence);
+typedef int32_t (*HengeVkQueueSubmit2Fn)(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence);
+typedef int32_t (*HengeVkQueuePresentKhrFn)(void *queue, const void *pPresentInfo);
+typedef int32_t (*HengeVkCreateDeviceFn)(void *physDev, const void *pCreateInfo, const void *pAlloc, void **pDevice);
+typedef void (*HengeVkDestroyDeviceFn)(void *device, const void *pAlloc);
+typedef void (*HengeVkGetPhysDevMemProps2Fn)(void *physDev, void *pMemoryProperties);
+
+typedef struct HengeVkBaseOutStruct {
+    uint32_t                     sType;
+    struct HengeVkBaseOutStruct *pNext;
+} HengeVkBaseOutStruct;
+
+/* VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT = 1000237000 */
+typedef struct {
+    uint32_t sType;
+    void    *pNext;
+    uint64_t heapBudget[16];
+    uint64_t heapUsage[16];
+} HengeVkMemoryBudgetPropsExt;
+
+static pthread_once_t               g_mvk_once = PTHREAD_ONCE_INIT;
+static void                        *g_mvk_handle = NULL;
+static HengeVkGetInstanceProcAddrFn g_mvk_gipa = NULL;
+static HengeVkGetDeviceProcAddrFn   g_mvk_gdpa = NULL;
+static HengeVkCreateDeviceFn        g_mvk_create_dev = NULL;
+static HengeVkDestroyDeviceFn       g_mvk_destroy_dev = NULL;
+static HengeVkQueueSubmitFn         g_mvk_queue_submit = NULL;
+static HengeVkQueueSubmit2Fn        g_mvk_queue_submit2 = NULL;
+static HengeVkQueuePresentKhrFn     g_mvk_queue_present = NULL;
+static HengeVkGetPhysDevMemProps2Fn g_mvk_get_mem_props2 = NULL;
+
+static void henge_mvk_load_once(void) {
+    /* Prevent cross-submission Metal command buffer coalescing on compute queues (~2 s iOS watchdog). */
+    setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 0);
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);
+    const char *candidates[] = {
+        "@rpath/MoltenVK.framework/MoltenVK",
+        "Frameworks/MoltenVK.framework/MoltenVK",
+        NULL
+    };
+    for (int i = 0; candidates[i] != NULL; i++) {
+        g_mvk_handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_mvk_handle != NULL) {
+            break;
+        }
+    }
+    if (g_mvk_handle != NULL) {
+        g_mvk_gipa = (HengeVkGetInstanceProcAddrFn)dlsym(g_mvk_handle, "vkGetInstanceProcAddr");
+        g_mvk_gdpa = (HengeVkGetDeviceProcAddrFn)dlsym(g_mvk_handle, "vkGetDeviceProcAddr");
+        if (g_mvk_gipa != NULL) {
+            g_mvk_create_dev = (HengeVkCreateDeviceFn)g_mvk_gipa(NULL, "vkCreateDevice");
+            g_mvk_destroy_dev = (HengeVkDestroyDeviceFn)g_mvk_gipa(NULL, "vkDestroyDevice");
+            g_mvk_queue_submit = (HengeVkQueueSubmitFn)g_mvk_gipa(NULL, "vkQueueSubmit");
+            g_mvk_queue_submit2 = (HengeVkQueueSubmit2Fn)g_mvk_gipa(NULL, "vkQueueSubmit2");
+            g_mvk_queue_present = (HengeVkQueuePresentKhrFn)g_mvk_gipa(NULL, "vkQueuePresentKHR");
+            g_mvk_get_mem_props2 = (HengeVkGetPhysDevMemProps2Fn)g_mvk_gipa(NULL, "vkGetPhysicalDeviceMemoryProperties2");
+        }
+    }
+}
+
+static int32_t henge_wrap_vkCreateDevice(void *physDev, const void *pCreateInfo, const void *pAlloc, void **pDevice) {
+    if (g_mvk_create_dev == NULL) return -13 /* VK_ERROR_UNKNOWN */;
+    int32_t res = g_mvk_create_dev(physDev, pCreateInfo, pAlloc, pDevice);
+    if (res == 0 && pDevice != NULL && *pDevice != NULL && g_mvk_gdpa != NULL) {
+        HengeVkDeviceWaitIdleFn wi = (HengeVkDeviceWaitIdleFn)g_mvk_gdpa(*pDevice, "vkDeviceWaitIdle");
+        pthread_mutex_lock(&g_venus_dev_mu);
+        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+            if (g_venus_devices[i].device == NULL) {
+                g_venus_devices[i].device = *pDevice;
+                g_venus_devices[i].wait_idle = wi;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_venus_dev_mu);
+    }
+    return res;
+}
+
+static void henge_wrap_vkDestroyDevice(void *device, const void *pAlloc) {
+    if (device != NULL) {
+        pthread_mutex_lock(&g_venus_dev_mu);
+        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+            if (g_venus_devices[i].device == device) {
+                g_venus_devices[i].device = NULL;
+                g_venus_devices[i].wait_idle = NULL;
+            }
+        }
+        pthread_mutex_unlock(&g_venus_dev_mu);
+    }
+    if (g_mvk_destroy_dev != NULL) {
+        g_mvk_destroy_dev(device, pAlloc);
+    }
+}
+
+static int32_t henge_wrap_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
+    if (g_mvk_queue_submit == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
+    henge_venus_gate_begin_submit();
+    int32_t res = g_mvk_queue_submit(queue, submitCount, pSubmits, fence);
+    henge_venus_gate_end_submit();
+    return res;
+}
+
+static int32_t henge_wrap_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
+    if (g_mvk_queue_submit2 == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
+    henge_venus_gate_begin_submit();
+    int32_t res = g_mvk_queue_submit2(queue, submitCount, pSubmits, fence);
+    henge_venus_gate_end_submit();
+    return res;
+}
+
+static int32_t henge_wrap_vkQueuePresentKHR(void *queue, const void *pPresentInfo) {
+    if (g_mvk_queue_present == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
+    henge_venus_gate_begin_submit();
+    int32_t res = g_mvk_queue_present(queue, pPresentInfo);
+    henge_venus_gate_end_submit();
+    return res;
+}
+
+static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2(void *physDev, void *pMemoryProperties) {
+    if (g_mvk_get_mem_props2 == NULL) return;
+    g_mvk_get_mem_props2(physDev, pMemoryProperties);
+    if (pMemoryProperties == NULL) return;
+    uint64_t vram_cap = henge_venus_get_vram_cap_bytes();
+    uint64_t avail = henge_available_memory_bytes();
+    HengeVkBaseOutStruct *cur = (HengeVkBaseOutStruct *)pMemoryProperties;
+    while (cur != NULL) {
+        if (cur->sType == 1000237000U) {
+            HengeVkMemoryBudgetPropsExt *bp = (HengeVkMemoryBudgetPropsExt *)cur;
+            for (uint32_t i = 0U; i < 16U; i++) {
+                if (bp->heapBudget[i] > 0ULL) {
+                    bp->heapBudget[i] = henge_gpu_clamp_memory_budget(bp->heapBudget[i], vram_cap, avail);
+                }
+            }
+        }
+        cur = cur->pNext;
+    }
+}
+
+static HengeVkVoidFn henge_venus_get_device_proc_addr(void *device, const char *pName) {
+    pthread_once(&g_mvk_once, henge_mvk_load_once);
+    if (pName != NULL) {
+        if (strcmp(pName, "vkDestroyDevice") == 0) return (HengeVkVoidFn)henge_wrap_vkDestroyDevice;
+        if (strcmp(pName, "vkQueueSubmit") == 0) return (HengeVkVoidFn)henge_wrap_vkQueueSubmit;
+        if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0)
+            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit2;
+        if (strcmp(pName, "vkQueuePresentKHR") == 0) return (HengeVkVoidFn)henge_wrap_vkQueuePresentKHR;
+    }
+    return (g_mvk_gdpa != NULL) ? g_mvk_gdpa(device, pName) : NULL;
+}
+
+__attribute__((visibility("default")))
+void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void) {
+    pthread_once(&g_mvk_once, henge_mvk_load_once);
+    if (pName != NULL) {
+        if (strcmp(pName, "vkGetDeviceProcAddr") == 0) return (HengeVkVoidFn)henge_venus_get_device_proc_addr;
+        if (strcmp(pName, "vkCreateDevice") == 0) return (HengeVkVoidFn)henge_wrap_vkCreateDevice;
+        if (strcmp(pName, "vkDestroyDevice") == 0) return (HengeVkVoidFn)henge_wrap_vkDestroyDevice;
+        if (strcmp(pName, "vkQueueSubmit") == 0) return (HengeVkVoidFn)henge_wrap_vkQueueSubmit;
+        if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0)
+            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit2;
+        if (strcmp(pName, "vkQueuePresentKHR") == 0) return (HengeVkVoidFn)henge_wrap_vkQueuePresentKHR;
+        if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0 ||
+            strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0)
+            return (HengeVkVoidFn)henge_wrap_vkGetPhysicalDeviceMemoryProperties2;
+    }
+    return (g_mvk_gipa != NULL) ? g_mvk_gipa(instance, pName) : NULL;
+}
+
+bool henge_venus_has_vulkan_runtime(void) {
+    pthread_once(&g_mvk_once, henge_mvk_load_once);
+    return g_mvk_handle != NULL && g_mvk_gipa != NULL;
+}
+#else
+void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void) {
+    (void)instance;
+    (void)pName;
+    return NULL;
+}
+
+bool henge_venus_has_vulkan_runtime(void) {
+    return false;
+}
+#endif

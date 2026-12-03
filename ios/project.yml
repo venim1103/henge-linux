@@ -144,6 +144,18 @@ targets:
     dependencies:
       - target: HengeLinuxJITExtension
         embed: true
+    postBuildScripts:
+      - name: Embed MoltenVK.framework if staged
+        basedOnDependencyAnalysis: false
+        script: |
+          MVK_SRC="${SRCROOT}/../.upstream/WindowsiOS/ios/gpu-deps/frameworks/MoltenVK.framework"
+          if [ -d "$MVK_SRC" ]; then
+            DEST_DIR="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"
+            mkdir -p "$DEST_DIR"
+            rm -rf "${DEST_DIR}/MoltenVK.framework"
+            cp -R "$MVK_SRC" "${DEST_DIR}/MoltenVK.framework"
+            echo "[HengeLinux] Embedded MoltenVK.framework into ${DEST_DIR}"
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.hengelinux.app
@@ -155,6 +167,12 @@ targets:
           - "$(SRCROOT)/../build/ios"
           - "$(SRCROOT)/../.upstream/WindowsiOS/ios/deps/lib"
           - "$(SRCROOT)/../.upstream/WindowsiOS/ios/gpu-deps/lib"
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/../.upstream/WindowsiOS/ios/gpu-deps/frameworks"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lhengelinux"

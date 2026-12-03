@@ -20,6 +20,7 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, readonly) BOOL isEngineLinked;
 @property (nonatomic, readonly) BOOL isRunning;
 @property (nonatomic, readonly) BOOL isVirgl3DActive;
+@property (nonatomic, readonly) BOOL isVenusVulkanActive;
 @property (nonatomic, readonly) BOOL hasSavedBackgroundSnapshot;
 @property (nonatomic, readonly) uint32_t activeRamMiB;
 @property (nonatomic, readonly) int activeCpuCount;

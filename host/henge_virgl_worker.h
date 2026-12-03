@@ -187,6 +187,23 @@ void henge_virgl_unregister_active_worker(HengeVirglWorker *worker);
 void henge_virgl_drain_active_worker(uint32_t timeout_ms);
 void henge_virgl_notify_active_memory_pressure(void);
 
+/*
+ * Multi-threaded Venus Vulkan lifecycle submission gate & VRAM budget control:
+ *   - On UIApplication.willResignActiveNotification, henge_venus_gate_pause() blocks
+ *     all new vkQueueSubmit / vkQueueSubmit2 / vkQueuePresentKHR calls across Venus
+ *     ring threads and drains active host VkDevices via vkDeviceWaitIdle().
+ *   - On didBecomeActiveNotification, henge_venus_gate_resume() wakes blocked threads.
+ */
+void henge_venus_gate_pause(uint32_t timeout_ms);
+void henge_venus_gate_resume(void);
+bool henge_venus_gate_is_paused(void);
+void henge_venus_gate_begin_submit(void);
+void henge_venus_gate_end_submit(void);
+void henge_venus_set_vram_cap_bytes(uint64_t vram_cap_bytes);
+uint64_t henge_venus_get_vram_cap_bytes(void);
+bool henge_venus_has_vulkan_runtime(void);
+void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void);
+
 #ifdef __cplusplus
 }
 #endif

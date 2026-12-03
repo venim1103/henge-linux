@@ -50,6 +50,14 @@ REQUIRED_HDRS=(
     "$GPU_DEPS/include/virglrenderer.h"
 )
 
+VIRGL_STAMP_EXPECTED="virgl-${VIRGL_VER}-venus-dload-v1-$(shasum -a 256 "$SCRIPT_DIR/patch_gpu_deps.py" | awk '{print $1}' | cut -c1-12)"
+VIRGL_STAMP_FILE="$GPU_DEPS/.virgl-build-stamp"
+virgl_up_to_date=0
+if [ -s "$GPU_DEPS/lib/libvirglrenderer.a" ] && [ -s "$GPU_DEPS/include/virglrenderer.h" ] && \
+   [ -s "$VIRGL_STAMP_FILE" ] && [ "$(cat "$VIRGL_STAMP_FILE")" = "$VIRGL_STAMP_EXPECTED" ]; then
+    virgl_up_to_date=1
+fi
+
 have_all_cached=1
 for lib in "${REQUIRED_LIBS[@]}"; do
     [ -s "$GPU_DEPS/lib/$lib" ] || have_all_cached=0
@@ -57,6 +65,7 @@ done
 for hdr in "${REQUIRED_HDRS[@]}"; do
     [ -s "$hdr" ] || have_all_cached=0
 done
+[ "$virgl_up_to_date" -eq 1 ] || have_all_cached=0
 
 if [ "$have_all_cached" -eq 1 ] && [ "${FORCE_REBUILD_GPU_DEPS:-0}" != "1" ]; then
     echo "[gpu-deps] Using cached iOS arm64 static 3D GPU archives in $GPU_DEPS"
@@ -270,9 +279,9 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 3. libvirglrenderer 1.2.0 (static, EGL/GLES only, Venus disabled)
+# 3. libvirglrenderer 1.2.0 (static, EGL/GLES + in-process Venus via dload)
 # ---------------------------------------------------------------------------
-if [ ! -s "$GPU_DEPS/lib/libvirglrenderer.a" ] || [ ! -s "$GPU_DEPS/include/virglrenderer.h" ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
+if [ "$virgl_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
     echo "[gpu-deps] Cross-compiling libvirglrenderer ${VIRGL_VER} for arm64-apple-ios${IOS_MIN_VERSION}"
     VIRGL_TAR="$WORK_DIR/virglrenderer-${VIRGL_VER}.tar.gz"
     if [ ! -s "$VIRGL_TAR" ]; then
@@ -312,7 +321,8 @@ if has_opt("platforms"):
     # ANGLE Metal EGL callbacks (create_gl_context/destroy_gl_context/make_current).
     print("-Dplatforms=auto")
 for name, val in [
-    ("venus", "false"),
+    ("venus", "true"),
+    ("vulkan-dload", "true"),
     ("minigbm_allocation", "false"),
     ("tests", "false"),
     ("video", "false"),
@@ -320,7 +330,7 @@ for name, val in [
     ("valgrind", "false"),
     ("tracing", "none"),
     ("fuzzer", "false"),
-    ("unstable-apis", "false"),
+    ("unstable-apis", "true"),
     ("drm-renderers", "[]"),
 ]:
     if has_opt(name):
@@ -329,35 +339,44 @@ for name, val in [
     fi
     echo "[gpu-deps] Configuring virglrenderer with: ${VIRGL_MESON_ARGS[*]}"
 
-    # Ensure Meson's build-machine python3 can import PyYAML (required by virglrenderer src/gallium/meson.build).
+    # Ensure Meson's build-machine python3 can import PyYAML & Mako (required by virglrenderer + Venus).
     PY_WITH_YAML="$(command -v python3)"
-    if ! "$PY_WITH_YAML" -c "import yaml" >/dev/null 2>&1; then
+    if ! "$PY_WITH_YAML" -c "import yaml, mako" >/dev/null 2>&1; then
         PY_VENV="$WORK_DIR/pyyaml_venv"
         if [ ! -x "$PY_VENV/bin/python3" ]; then
             "$PY_WITH_YAML" -m venv "$PY_VENV"
-            "$PY_VENV/bin/pip" install --quiet pyyaml
+            "$PY_VENV/bin/pip" install --quiet pyyaml mako
         fi
         PY_WITH_YAML="$PY_VENV/bin/python3"
     fi
     YAML_SITE="$("$PY_WITH_YAML" -c 'import pathlib, yaml; print(pathlib.Path(yaml.__file__).resolve().parent.parent)')"
+    MAKO_SITE="$("$PY_WITH_YAML" -c 'import pathlib, mako; print(pathlib.Path(mako.__file__).resolve().parent.parent)')"
+    EXTRA_PY_PATH="$YAML_SITE"
+    if [ "$MAKO_SITE" != "$YAML_SITE" ]; then
+        EXTRA_PY_PATH="${EXTRA_PY_PATH}:$MAKO_SITE"
+    fi
     NATIVE_FILE="$WORK_DIR/ios-native.ini"
     cat <<EOF > "$NATIVE_FILE"
 [binaries]
 python3 = '$PY_WITH_YAML'
 EOF
 
-    PYTHONPATH="$YAML_SITE${PYTHONPATH:+:$PYTHONPATH}" \
+    PYTHONPATH="$EXTRA_PY_PATH${PYTHONPATH:+:$PYTHONPATH}" \
     PKG_CONFIG_LIBDIR="$GPU_DEPS/lib/pkgconfig" \
     meson setup "$VIRGL_BLD" "$VIRGL_SRC" \
         --native-file "$NATIVE_FILE" \
         "${VIRGL_MESON_ARGS[@]}"
-    PYTHONPATH="$YAML_SITE${PYTHONPATH:+:$PYTHONPATH}" \
-    ninja -C "$VIRGL_BLD" -j"$NCPU"
+    PYTHONPATH="$EXTRA_PY_PATH${PYTHONPATH:+:$PYTHONPATH}" \
+    ninja -C "$VIRGL_BLD" -j"$NCPU" || {
+        echo "[gpu-deps] Parallel virglrenderer build failed; re-running -j1 for exact diagnostics:" >&2
+        PYTHONPATH="$EXTRA_PY_PATH${PYTHONPATH:+:$PYTHONPATH}" ninja -C "$VIRGL_BLD" -j1
+    }
     ninja -C "$VIRGL_BLD" install
 
-    if [ -s "$GPU_DEPS/include/virgl/virglrenderer.h" ] && [ ! -s "$GPU_DEPS/include/virglrenderer.h" ]; then
-        cp "$GPU_DEPS/include/virgl/virglrenderer.h" "$GPU_DEPS/include/virglrenderer.h"
+    if [ -s "$GPU_DEPS/include/virgl/virglrenderer.h" ]; then
+        cp -f "$GPU_DEPS/include/virgl/virglrenderer.h" "$GPU_DEPS/include/virglrenderer.h"
     fi
+    printf '%s\n' "$VIRGL_STAMP_EXPECTED" > "$VIRGL_STAMP_FILE"
 else
     echo "[gpu-deps] Using cached libvirglrenderer.a in $GPU_DEPS/lib"
 fi
@@ -378,14 +397,51 @@ done
 echo "[gpu-deps] All iOS arm64 static 3D GPU dependencies ready:"
 ls -lh "$GPU_DEPS/lib"
 
+# Optional MoltenVK.framework staging (v0.4.0 Phase 4B):
+# When MOLTENVK_XCFRAMEWORK or MOLTENVK_TAR_URL is provided, stages MoltenVK.framework
+# into $GPU_DEPS/frameworks/MoltenVK.framework for HengeLinux.app/Frameworks/.
+MVK_FW_DIR="$GPU_DEPS/frameworks/MoltenVK.framework"
+if [ -n "${MOLTENVK_XCFRAMEWORK:-}" ] && [ -d "$MOLTENVK_XCFRAMEWORK" ]; then
+    MVK_SLICE="$(find "$MOLTENVK_XCFRAMEWORK" -maxdepth 3 -name 'MoltenVK.framework' -path '*ios*' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$MVK_SLICE" ]; then
+        mkdir -p "$GPU_DEPS/frameworks"
+        rm -rf "$MVK_FW_DIR"
+        cp -R "$MVK_SLICE" "$MVK_FW_DIR"
+        echo "[gpu-deps] Staged MoltenVK.framework from $MVK_SLICE"
+    fi
+elif [ -n "${MOLTENVK_TAR_URL:-}" ]; then
+    MVK_TAR="$WORK_DIR/MoltenVK-ios.tar.gz"
+    if [ ! -s "$MVK_TAR" ]; then
+        curl -fL --retry 3 -o "${MVK_TAR}.part" "$MOLTENVK_TAR_URL"
+        mv "${MVK_TAR}.part" "$MVK_TAR"
+    fi
+    MVK_UNPACK="$WORK_DIR/moltenvk-unpack"
+    rm -rf "$MVK_UNPACK"
+    mkdir -p "$MVK_UNPACK"
+    tar -xf "$MVK_TAR" -C "$MVK_UNPACK"
+    MVK_SLICE="$(find "$MVK_UNPACK" -maxdepth 4 -name 'MoltenVK.framework' -path '*ios*' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$MVK_SLICE" ]; then
+        mkdir -p "$GPU_DEPS/frameworks"
+        rm -rf "$MVK_FW_DIR"
+        cp -R "$MVK_SLICE" "$MVK_FW_DIR"
+        echo "[gpu-deps] Staged MoltenVK.framework from tarball"
+    fi
+fi
+
 # Link & Mach-O deployment target smoke test against the exact iOS frameworks in ios/project.yml
 SMOKE_C="$WORK_DIR/gpu_link_smoke.c"
 SMOKE_BIN="$WORK_DIR/gpu_link_smoke"
 cat <<'EOF' > "$SMOKE_C"
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
+#define VIRGL_RENDERER_UNSTABLE_APIS 1
 #include <virglrenderer.h>
 extern int epoxy_gl_version(void);
+void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void) {
+    (void)instance;
+    (void)pName;
+    return (void (*)(void))0;
+}
 int main(void) {
     EGLDisplay d = eglGetPlatformDisplay(0x3202, (void *)0, (const EGLAttrib *)0);
     if (d == EGL_NO_DISPLAY) d = eglGetDisplay(EGL_DEFAULT_DISPLAY);

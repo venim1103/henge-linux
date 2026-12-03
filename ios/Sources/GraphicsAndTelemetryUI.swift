@@ -351,6 +351,8 @@ struct GraphicsDisplayConfigSections: View {
         case .gop2D: return "rectangle.on.rectangle"
         case .virtioGpu2D: return "display"
         case .virgl3D: return "cube.transparent.fill"
+        case .hybrid3D: return "square.stack.3d.up.fill"
+        case .venusVulkan: return "flame.fill"
         }
     }
 
@@ -364,6 +366,14 @@ struct GraphicsDisplayConfigSections: View {
             return henge_virtio_gpu_has_virglrenderer()
                 ? "Async VirGL 3D (ANGLE Metal + IOSurface) · GLES 3.0 Wayland"
                 : "VirGL 3D staged · Falls back seamlessly to Enhanced 2D KMS"
+        case .hybrid3D:
+            return henge_venus_has_vulkan_runtime()
+                ? "VirGL ES 3.0 + In-Process Venus Vulkan 1.3/1.4 (MoltenVK)"
+                : "Dual-context VirGL + Venus 1.2 staged · Bundle MoltenVK.framework"
+        case .venusVulkan:
+            return henge_venus_has_vulkan_runtime()
+                ? "Venus Vulkan 1.3/1.4 & Compute + Mesa Zink (ES 3.1 / GL 3.3+)"
+                : "Venus Vulkan + Zink staged · Skips ANGLE on memory-tight VMs"
         }
     }
 
@@ -476,6 +486,10 @@ struct LivePerformanceHUDPill: View {
             return HengeVMBridge.shared.isVirgl3DActive ? "VirGL 3D" : "2D KMS"
         case 2:
             return "2D KMS"
+        case 3:
+            return HengeVMBridge.shared.isVenusVulkanActive ? "Hybrid VK" : "VirGL 3D"
+        case 4:
+            return HengeVMBridge.shared.isVenusVulkanActive ? "Venus VK" : "2D KMS"
         default:
             return "2D GOP"
         }

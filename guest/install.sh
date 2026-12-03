@@ -466,13 +466,18 @@ if command -v apt-get >/dev/null 2>&1; then
             update-initramfs -u >/dev/null 2>&1 || true
         fi
     fi
+    if [ "$DISTRO" != "debian" ]; then
+        apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools 2>/dev/null || true
+    else
+        printf '[henge-desktop] Skipping default Vulkan WSI packages on Debian 13 (verify Mesa >= 26.2 before enabling Venus WSI).\n'
+    fi
     systemctl set-default graphical.target >/dev/null 2>&1 || true
     systemctl enable sddm >/dev/null 2>&1 || true
 elif command -v dnf >/dev/null 2>&1; then
     dnf install -y --setopt=install_weak_deps=False \
         lxqt-session lxqt-panel lxqt-runner lxqt-config lxqt-themes openbox \
         sddm qterminal pcmanfm-qt xorg-x11-server-Xorg xorg-x11-drv-fbdev dbus-x11 \
-        mesa-dri-drivers mesa-libEGL mesa-libGLES
+        mesa-dri-drivers mesa-libEGL mesa-libGLES mesa-vulkan-drivers vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
         dnf install -y --setopt=install_weak_deps=False labwc lxqt-wayland-session xorg-x11-server-Xwayland 2>/dev/null || true
     fi
@@ -481,7 +486,8 @@ elif command -v dnf >/dev/null 2>&1; then
 elif command -v zypper >/dev/null 2>&1; then
     zypper --non-interactive install --no-recommends \
         lxqt-session lxqt-panel lxqt-config openbox sddm qterminal pcmanfm-qt \
-        xorg-x11-server xf86-video-fbdev Mesa-dri Mesa-gallium Mesa-libEGL1
+        xorg-x11-server xf86-video-fbdev Mesa-dri Mesa-gallium Mesa-libEGL1 \
+        Mesa-vulkan-device-select vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
         zypper --non-interactive install --no-recommends labwc lxqt-wayland-session xwayland 2>/dev/null || true
     fi
@@ -492,6 +498,7 @@ elif command -v apk >/dev/null 2>&1; then
     apk add xorg-server xf86-video-fbdev xf86-input-libinput eudev \
         mesa-dri-gallium mesa-egl mesa-gles \
         lxqt-desktop openbox qterminal pcmanfm-qt sddm dbus-x11 font-dejavu
+    apk add mesa-vulkan-virtio vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
         apk add labwc seatd xwayland 2>/dev/null || true
         rc-update add seatd default >/dev/null 2>&1 || true
@@ -501,7 +508,7 @@ elif command -v apk >/dev/null 2>&1; then
     rc-update add sddm default >/dev/null 2>&1 || true
 elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed \
-        xorg-server xf86-video-fbdev mesa mesa-utils \
+        xorg-server xf86-video-fbdev mesa mesa-utils vulkan-virtio vulkan-tools \
         lxqt openbox sddm qterminal pcmanfm-qt breeze-icons
     if [ "$SESSION_PREF" = "wayland" ]; then
         pacman -S --noconfirm --needed labwc lxqt-wayland-session xorg-xwayland 2>/dev/null || true
@@ -509,7 +516,7 @@ elif command -v pacman >/dev/null 2>&1; then
     systemctl set-default graphical.target >/dev/null 2>&1 || true
     systemctl enable sddm >/dev/null 2>&1 || true
 elif command -v xbps-install >/dev/null 2>&1; then
-    xbps-install -Sy xorg-minimal xf86-video-fbdev mesa-dri lxqt openbox sddm qterminal pcmanfm-qt dbus
+    xbps-install -Sy xorg-minimal xf86-video-fbdev mesa-dri mesa-vulkan-virtio vulkan-tools lxqt openbox sddm qterminal pcmanfm-qt dbus
     if [ "$SESSION_PREF" = "wayland" ]; then
         xbps-install -y labwc xorg-server-xwayland 2>/dev/null || true
     fi
@@ -519,6 +526,14 @@ else
     printf '[henge-desktop] Unsupported package manager on %s.\n' "$DISTRO" >&2
     exit 1
 fi
+
+cat <<'ZEOF' > /usr/local/bin/henge-gl-zink
+#!/bin/sh
+set -eu
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+exec "$@"
+ZEOF
+chmod 0755 /usr/local/bin/henge-gl-zink
 
 if [ -x /usr/local/sbin/henge-xorg-autodetect ]; then
     /usr/local/sbin/henge-xorg-autodetect || true
