@@ -548,6 +548,52 @@ def patch_virgl(virgl_root: Path) -> None:
                 vkr_file.write_text(vtxt, encoding="utf-8")
                 print(f"[gpu-patch] {vkr_file}: wired iOS MoltenVK loader & henge_venus_get_instance_proc_addr")
 
+    # 7. Darwin/iOS POSIX shim for clock_nanosleep() used by src/venus/vkr_ring.c:
+    #    Apple SDKs omit clock_nanosleep(); emulate relative/absolute sleeps via nanosleep().
+    for vkr_file in virgl_root.rglob("vkr_*.c"):
+        vtxt = vkr_file.read_text(encoding="utf-8")
+        if "HENGE_DARWIN_CLOCK_NANOSLEEP" not in vtxt and "clock_nanosleep(" in vtxt:
+            shim = (
+                "/* HENGE_DARWIN_CLOCK_NANOSLEEP */\n"
+                "#if defined(__APPLE__)\n"
+                "#include <time.h>\n"
+                "static inline int henge_darwin_clock_nanosleep(clockid_t clock_id,\n"
+                "                                               int flags,\n"
+                "                                               const struct timespec *req,\n"
+                "                                               struct timespec *rem)\n"
+                "{\n"
+                "    if (flags == 0) {\n"
+                "        return nanosleep(req, rem);\n"
+                "    }\n"
+                "    struct timespec now, diff;\n"
+                "    if (clock_gettime(clock_id, &now) != 0) {\n"
+                "        return nanosleep(req, rem);\n"
+                "    }\n"
+                "    if (req->tv_sec < now.tv_sec ||\n"
+                "        (req->tv_sec == now.tv_sec && req->tv_nsec <= now.tv_nsec)) {\n"
+                "        return 0;\n"
+                "    }\n"
+                "    diff.tv_sec = req->tv_sec - now.tv_sec;\n"
+                "    diff.tv_nsec = req->tv_nsec - now.tv_nsec;\n"
+                "    if (diff.tv_nsec < 0) {\n"
+                "        diff.tv_sec -= 1;\n"
+                "        diff.tv_nsec += 1000000000L;\n"
+                "    }\n"
+                "    return nanosleep(&diff, rem);\n"
+                "}\n"
+                "#define clock_nanosleep henge_darwin_clock_nanosleep\n"
+                "#endif\n\n"
+            )
+            insert_pos = vtxt.rfind("#include ")
+            if insert_pos != -1:
+                line_end = vtxt.find("\n", insert_pos)
+                if line_end != -1:
+                    vtxt = vtxt[: line_end + 1] + "\n" + shim + vtxt[line_end + 1 :]
+            else:
+                vtxt = shim + vtxt
+            vkr_file.write_text(vtxt, encoding="utf-8")
+            print(f"[gpu-patch] {vkr_file}: added Darwin clock_nanosleep() shim")
+
 
 def main() -> int:
     if len(sys.argv) < 3:

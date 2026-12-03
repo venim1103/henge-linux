@@ -368,8 +368,8 @@ EOF
         "${VIRGL_MESON_ARGS[@]}"
     PYTHONPATH="$EXTRA_PY_PATH${PYTHONPATH:+:$PYTHONPATH}" \
     ninja -C "$VIRGL_BLD" -j"$NCPU" || {
-        echo "[gpu-deps] Parallel virglrenderer build failed; re-running -j1 for exact diagnostics:" >&2
-        PYTHONPATH="$EXTRA_PY_PATH${PYTHONPATH:+:$PYTHONPATH}" ninja -C "$VIRGL_BLD" -j1
+        echo "[gpu-deps] Parallel virglrenderer build failed; re-running -j1 -k 0 for all diagnostics:" >&2
+        PYTHONPATH="$EXTRA_PY_PATH${PYTHONPATH:+:$PYTHONPATH}" ninja -C "$VIRGL_BLD" -j1 -k 0
     }
     ninja -C "$VIRGL_BLD" install
 
