@@ -1463,9 +1463,12 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             bool was_cursor0 = (res_id != 0U &&
                                 henge_virtio_gpu_get_cursor_state(w->gpu, 0U, &cur_st) == 0 &&
                                 cur_st.resource_id == res_id);
-            if (was_mapped && w->on_hostmem_unmap != NULL) {
-                /* Execute 3-step cross-vCPU TLB shootdown BEFORE virglrenderer frees host memory. */
-                (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
+            if (was_mapped) {
+                (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, NULL, 0ULL);
+                if (w->on_hostmem_unmap != NULL) {
+                    /* Execute 3-step cross-vCPU TLB shootdown BEFORE virglrenderer frees host memory. */
+                    (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
+                }
             }
             resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
                 w->gpu, node->cmd_type, node->ctx_id, res_id, 0U, 0U, 0U, 0U, NULL, 0U);
@@ -1603,8 +1606,9 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                     }
 #endif
                     if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO &&
-                        w->on_hostmem_map != NULL && host_ptr != NULL && map_size > 0ULL) {
-                        if (w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U) != 0) {
+                        host_ptr != NULL && map_size > 0ULL) {
+                        if (w->on_hostmem_map != NULL &&
+                            w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U) != 0) {
 #if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
                             if (w->virgl_initialized) {
                                 (void)virgl_renderer_resource_unmap(res_id);
@@ -1612,6 +1616,8 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
 #endif
                             (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
                             resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                        } else {
+                            (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, host_ptr, map_size);
                         }
                     }
                 }
@@ -1638,6 +1644,7 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 ? read_le32(node->payload)
                 : 0U;
             if (henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, NULL)) {
+                (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, NULL, 0ULL);
                 if (w->on_hostmem_unmap != NULL) {
                     /* 3-step cross-vCPU TLB shootdown BEFORE virgl_renderer_resource_unmap(). */
                     (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
@@ -1675,8 +1682,14 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 resp_type = (uint32_t)henge_virtio_gpu_set_scanout_blob(
                     w->gpu, scanout_id, res_id, rx, ry, eff_w, eff_h, fmt, stride0, offset0);
                 if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
-                    scanout_id == 0U && w->on_display_event != NULL) {
-                    w->on_display_event(w->callback_opaque, 0U, false, true);
+                    scanout_id < HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
+                    /* Clear stale VirGL IOSurface front slot so fb_metal presents the live blob scanout. */
+                    if (w->swapchains[scanout_id] != NULL) {
+                        henge_gpu_swapchain_clear_front(w->swapchains[scanout_id]);
+                    }
+                    if (scanout_id == 0U && w->on_display_event != NULL) {
+                        w->on_display_event(w->callback_opaque, 0U, false, true);
+                    }
                 }
             }
             write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
@@ -1987,7 +2000,8 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                         henge_gpu_telemetry_inc_3d_flushes();
                         for (uint32_t s = 0U; s < HENGE_VIRTIO_GPU_MAX_SCANOUTS; s++) {
                             if (res_id == henge_virtio_gpu_scanout_resource(w->gpu, s) &&
-                                w->swapchains[s] != NULL) {
+                                w->swapchains[s] != NULL &&
+                                !henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, NULL)) {
                                 uint32_t slot_idx = 0U;
                                 HengeGpuSwapchainSlot slot;
                                 if (henge_gpu_swapchain_acquire_back(w->swapchains[s], &slot_idx, &slot) == 0) {

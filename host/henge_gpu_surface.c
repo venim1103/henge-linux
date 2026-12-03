@@ -324,6 +324,15 @@ int henge_gpu_swapchain_get_front(const HengeGpuSwapchain *sc,
     return 0;
 }
 
+void henge_gpu_swapchain_clear_front(HengeGpuSwapchain *sc) {
+    if (sc == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&sc->mu);
+    sc->has_front = false;
+    pthread_mutex_unlock(&sc->mu);
+}
+
 uint32_t henge_gpu_swapchain_slot_count(const HengeGpuSwapchain *sc) {
     if (sc == NULL) {
         return 0U;

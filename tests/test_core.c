@@ -1698,7 +1698,7 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(henge_gpu_ram_reserve_mib(4, 3350ULL << 20) == 512U);
     HENGE_CHECK(henge_gpu_ram_reserve_mib(4, 5120ULL << 20) == 896U);
 
-    /* 3. Swapchain direct Metal texture publishing + RAII cleanup. */
+    /* 3. Swapchain direct Metal texture publishing + clear_front + RAII cleanup. */
     HengeGpuSwapchain *sc = henge_gpu_swapchain_create();
     HENGE_CHECK(sc != NULL);
     int fake_tex = 0x5A;
@@ -1709,9 +1709,44 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(henge_gpu_swapchain_get_front(sc, &front) == 0);
     HENGE_CHECK(front.mtl_texture == &fake_tex && front.iosurface == NULL);
     HENGE_CHECK(front.width == 1920U && front.height == 1080U && front.signal_value == 42ULL && front.is_srgb);
+    henge_gpu_swapchain_clear_front(sc);
+    HENGE_CHECK(henge_gpu_swapchain_get_front(sc, &front) == -1);
     henge_gpu_swapchain_destroy(sc);
 
-    /* 4. Multi-threaded Venus willResignActive pause/resume gate. */
+    /* 4. Live Venus blob scanout frame resolution, flush dirtying, and unmap invalidation. */
+    HengeVirtioGpuConfig vcfg;
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_VENUS_VK, 64U, &vcfg) == 0);
+    HengeVirtioGpuDevice *vgpu = henge_virtio_gpu_create(&vcfg);
+    HENGE_CHECK(vgpu != NULL);
+    HENGE_CHECK(henge_virtio_gpu_ctx_create(vgpu, 1U, HENGE_VIRTIO_GPU_CAPSET_VENUS) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    static uint8_t blob_mem[65536];
+    memset(blob_mem, 0x3C, sizeof(blob_mem));
+    HENGE_CHECK(henge_virtio_gpu_create_blob(
+        vgpu, 1U, 77U, HENGE_VIRTIO_GPU_BLOB_MEM_HOST3D,
+        HENGE_VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE | HENGE_VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE,
+        9ULL, sizeof(blob_mem)) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    uint32_t minfo = 0U;
+    HENGE_CHECK(henge_virtio_gpu_map_blob(vgpu, 77U, 0x10000ULL, &minfo) == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO);
+    HENGE_CHECK(henge_virtio_gpu_set_blob_host_ptr(vgpu, 77U, blob_mem, sizeof(blob_mem)) == 0);
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
+        vgpu, 0U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 4096U) ==
+        HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    const uint8_t *spx = NULL;
+    uint32_t sw = 0U, sh = 0U, sstride = 0U;
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 0U, &spx, &sw, &sh, &sstride) == 0);
+    HENGE_CHECK(spx == blob_mem + 4096U && sw == 64U && sh == 64U && sstride == 256U);
+    HengeGpuDirtyRect drect;
+    HENGE_CHECK(henge_virtio_gpu_consume_scanout_dirty(vgpu, 0U, &drect) == 0 && drect.full);
+    HENGE_CHECK(henge_virtio_gpu_process_ctrl(
+        vgpu, HENGE_VIRTIO_GPU_CMD_RESOURCE_FLUSH, 0U, 77U, 0U, 64U, 64U, 0U, NULL, 0U) ==
+        HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_consume_scanout_dirty(vgpu, 0U, &drect) == 0 && drect.valid && drect.width == 64U);
+    /* Unmap must immediately invalidate scanout host pointer (zero dangling read). */
+    HENGE_CHECK(henge_virtio_gpu_unmap_blob(vgpu, 77U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 0U, &spx, &sw, &sh, &sstride) == -1);
+    henge_virtio_gpu_destroy(vgpu);
+
+    /* 5. Multi-threaded Venus willResignActive pause/resume gate. */
     HENGE_CHECK(!henge_venus_gate_is_paused());
     henge_venus_gate_pause(250U);
     HENGE_CHECK(henge_venus_gate_is_paused());

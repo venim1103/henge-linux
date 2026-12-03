@@ -40,6 +40,8 @@ EPOXY_URL="https://download.gnome.org/sources/libepoxy/1.5/libepoxy-${EPOXY_VER}
 EPOXY_SHA256="072cda4b59dd098bba8c2363a6247299db1fa89411dc221c8b81b8ee8192e623"
 VIRGL_VER="1.2.0"
 VIRGL_URL="https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGL_VER}/virglrenderer-${VIRGL_VER}.tar.gz"
+MOLTENVK_VER="1.4.2"
+MOLTENVK_DEFAULT_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/v${MOLTENVK_VER}/MoltenVK-ios.tar"
 
 REQUIRED_LIBS=(libEGL.a libGLESv2.a libepoxy.a libvirglrenderer.a)
 REQUIRED_HDRS=(
@@ -58,6 +60,15 @@ if [ -s "$GPU_DEPS/lib/libvirglrenderer.a" ] && [ -s "$GPU_DEPS/include/virglren
     virgl_up_to_date=1
 fi
 
+MVK_FW_DIR="$GPU_DEPS/frameworks/MoltenVK.framework"
+MVK_STAMP_EXPECTED="moltenvk-${MOLTENVK_VER}-ios-arm64-dynamic-v1"
+MVK_STAMP_FILE="$GPU_DEPS/.moltenvk-build-stamp"
+mvk_up_to_date=0
+if [ -s "$MVK_FW_DIR/MoltenVK" ] && [ -s "$MVK_STAMP_FILE" ] && \
+   [ "$(cat "$MVK_STAMP_FILE")" = "$MVK_STAMP_EXPECTED" ]; then
+    mvk_up_to_date=1
+fi
+
 have_all_cached=1
 for lib in "${REQUIRED_LIBS[@]}"; do
     [ -s "$GPU_DEPS/lib/$lib" ] || have_all_cached=0
@@ -66,6 +77,7 @@ for hdr in "${REQUIRED_HDRS[@]}"; do
     [ -s "$hdr" ] || have_all_cached=0
 done
 [ "$virgl_up_to_date" -eq 1 ] || have_all_cached=0
+[ "$mvk_up_to_date" -eq 1 ] || have_all_cached=0
 
 if [ "$have_all_cached" -eq 1 ] && [ "${FORCE_REBUILD_GPU_DEPS:-0}" != "1" ]; then
     echo "[gpu-deps] Using cached iOS arm64 static 3D GPU archives in $GPU_DEPS"
@@ -397,35 +409,52 @@ done
 echo "[gpu-deps] All iOS arm64 static 3D GPU dependencies ready:"
 ls -lh "$GPU_DEPS/lib"
 
-# Optional MoltenVK.framework staging (v0.4.0 Phase 4B):
-# When MOLTENVK_XCFRAMEWORK or MOLTENVK_TAR_URL is provided, stages MoltenVK.framework
-# into $GPU_DEPS/frameworks/MoltenVK.framework for HengeLinux.app/Frameworks/.
-MVK_FW_DIR="$GPU_DEPS/frameworks/MoltenVK.framework"
-if [ -n "${MOLTENVK_XCFRAMEWORK:-}" ] && [ -d "$MOLTENVK_XCFRAMEWORK" ]; then
-    MVK_SLICE="$(find "$MOLTENVK_XCFRAMEWORK" -maxdepth 3 -name 'MoltenVK.framework' -path '*ios*' 2>/dev/null | head -n 1 || true)"
-    if [ -n "$MVK_SLICE" ]; then
-        mkdir -p "$GPU_DEPS/frameworks"
-        rm -rf "$MVK_FW_DIR"
-        cp -R "$MVK_SLICE" "$MVK_FW_DIR"
-        echo "[gpu-deps] Staged MoltenVK.framework from $MVK_SLICE"
+# ---------------------------------------------------------------------------
+# 4. MoltenVK.framework v1.4.2 (dynamic ios-arm64 framework for Venus Vulkan)
+# ---------------------------------------------------------------------------
+if [ "$mvk_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
+    MVK_SLICE=""
+    if [ -n "${MOLTENVK_XCFRAMEWORK:-}" ] && [ -d "$MOLTENVK_XCFRAMEWORK" ]; then
+        MVK_SLICE="$(find "$MOLTENVK_XCFRAMEWORK" -maxdepth 4 -type d -name 'MoltenVK.framework' -path '*ios-arm64/*' ! -path '*simulator*' ! -path '*static*' 2>/dev/null | head -n 1 || true)"
+    else
+        MVK_URL="${MOLTENVK_TAR_URL:-$MOLTENVK_DEFAULT_URL}"
+        MVK_TAR="$WORK_DIR/MoltenVK-${MOLTENVK_VER}-ios.tar"
+        echo "[gpu-deps] Fetching Khronos MoltenVK v${MOLTENVK_VER} iOS dynamic framework"
+        if [ ! -s "$MVK_TAR" ]; then
+            curl -fL --retry 3 -o "${MVK_TAR}.part" "$MVK_URL"
+            mv "${MVK_TAR}.part" "$MVK_TAR"
+        fi
+        MVK_UNPACK="$WORK_DIR/moltenvk-unpack"
+        rm -rf "$MVK_UNPACK"
+        mkdir -p "$MVK_UNPACK"
+        tar -xf "$MVK_TAR" -C "$MVK_UNPACK"
+        MVK_SLICE="$(find "$MVK_UNPACK" -type d -name 'MoltenVK.framework' -path '*dynamic*' -path '*ios-arm64/*' ! -path '*simulator*' 2>/dev/null | head -n 1 || true)"
+        if [ -z "$MVK_SLICE" ]; then
+            MVK_SLICE="$(find "$MVK_UNPACK" -type d -name 'MoltenVK.framework' -path '*ios-arm64*' ! -path '*simulator*' ! -path '*static*' 2>/dev/null | head -n 1 || true)"
+        fi
     fi
-elif [ -n "${MOLTENVK_TAR_URL:-}" ]; then
-    MVK_TAR="$WORK_DIR/MoltenVK-ios.tar.gz"
-    if [ ! -s "$MVK_TAR" ]; then
-        curl -fL --retry 3 -o "${MVK_TAR}.part" "$MOLTENVK_TAR_URL"
-        mv "${MVK_TAR}.part" "$MVK_TAR"
+    if [ -z "$MVK_SLICE" ] || [ ! -s "$MVK_SLICE/MoltenVK" ]; then
+        echo "[gpu-deps] ERROR: could not locate dynamic ios-arm64 MoltenVK.framework slice!" >&2
+        exit 1
     fi
-    MVK_UNPACK="$WORK_DIR/moltenvk-unpack"
-    rm -rf "$MVK_UNPACK"
-    mkdir -p "$MVK_UNPACK"
-    tar -xf "$MVK_TAR" -C "$MVK_UNPACK"
-    MVK_SLICE="$(find "$MVK_UNPACK" -maxdepth 4 -name 'MoltenVK.framework' -path '*ios*' 2>/dev/null | head -n 1 || true)"
-    if [ -n "$MVK_SLICE" ]; then
-        mkdir -p "$GPU_DEPS/frameworks"
-        rm -rf "$MVK_FW_DIR"
-        cp -R "$MVK_SLICE" "$MVK_FW_DIR"
-        echo "[gpu-deps] Staged MoltenVK.framework from tarball"
+    if ! otool -hv "$MVK_SLICE/MoltenVK" | grep -q "DYLIB"; then
+        echo "[gpu-deps] ERROR: MoltenVK slice is not a dynamic framework (MH_DYLIB): $MVK_SLICE" >&2
+        otool -hv "$MVK_SLICE/MoltenVK" >&2
+        exit 1
     fi
+    if ! otool -l "$MVK_SLICE/MoltenVK" | grep -A 3 "LC_BUILD_VERSION" | grep -Eq "platform (2|IOS)"; then
+        echo "[gpu-deps] ERROR: MoltenVK slice does not target iPhoneOS (platform 2 / IOS): $MVK_SLICE" >&2
+        otool -l "$MVK_SLICE/MoltenVK" | grep -A 4 "LC_BUILD_VERSION" >&2
+        exit 1
+    fi
+    mkdir -p "$GPU_DEPS/frameworks"
+    rm -rf "$MVK_FW_DIR"
+    cp -R "$MVK_SLICE" "$MVK_FW_DIR"
+    printf '%s\n' "$MVK_STAMP_EXPECTED" > "$MVK_STAMP_FILE"
+    echo "[gpu-deps] Staged dynamic ios-arm64 MoltenVK.framework v${MOLTENVK_VER}:"
+    ls -lh "$MVK_FW_DIR/MoltenVK"
+else
+    echo "[gpu-deps] Using cached MoltenVK.framework in $MVK_FW_DIR"
 fi
 
 # Link & Mach-O deployment target smoke test against the exact iOS frameworks in ios/project.yml
