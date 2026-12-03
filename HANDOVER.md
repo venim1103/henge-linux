@@ -1,6 +1,6 @@
 # `henge-linux` Project Handover Document
 
-**Last Updated:** 2026-11-26
+**Last Updated:** 2026-12-03
 **Repository:** `venim1103/henge-linux` (branch: `main`, target release: `v0.3.1`)
 **License:** `GPL-3.0-or-later` (`LICENSE`)
 
@@ -123,7 +123,12 @@ All foundational documentation, cross-platform C/ASM host primitives, `hvsparse`
 | `2cb0945` | Raised `henge_virtio_gpu_attach_backing()` limit to `16,384` entries, exempted 1D `PIPE_BUFFER` staging uploads from GPU VRAM cap accounting, added `CREATE_3D`/`ATTACH_BACKING` rejection logs + 14-dword `COPY_TRANSFER3D` dumps, and moved Mousepad/Split Deck next to Keyboard & Special Keys in `SessionView.swift` (`CI Run #45678758612` green) |
 | `31086a7` | Introduced tiered Jetsam VRAM floor in `host/henge_gpu_surface.{h,c}` (`320 MiB` for `> 16 MiB` allocations / `64 MiB` critical floor for normal `≤ 16 MiB` desktop/video textures) preventing false-positive `0x1201` OOM context poisoning during Firefox video playback (`CI Run #45709775056` green) |
 | `e3f4ea8` | Isolated `angle_blit_scanout_to_iosurface()` onto a dedicated shared `egl_blit_ctx` (fixing Ubuntu background smearing), gated `num_scanouts = 2` behind `enable_dual_scanout` (preventing `lxqt-config-monitor` split on rotation), reset `stop_requested = 0` on `hv_winvm_create()`/`hv_winvm_start()` (fixing in-session VM restarts), and removed deprecated `chpasswd.list` for non-Alpine `CIDATA` (`CI Run #45719471475` green) |
-| `HEAD` | **`v0.3.1` Release Prep:** Bumped `MARKETING_VERSION` to `0.3.1` (`CURRENT_PROJECT_VERSION: 9`) in `ios/project.yml` + `HengeVMBridge.mm`, updated `.github/workflows/release.yml` default tag (`v0.3.1`) and highlights, and synced `README.md`, `docs/SETUP.md`, `PLAN.md`, and `HANDOVER.md` |
+| `29ff8c4` | **`v0.3.1` Initial Release Prep:** Bumped `MARKETING_VERSION` to `0.3.1` (`CURRENT_PROJECT_VERSION: 9`) in `ios/project.yml` + `HengeVMBridge.mm`, updated `.github/workflows/release.yml` default tag (`v0.3.1`) and highlights, and synced `README.md`, `docs/SETUP.md`, `PLAN.md`, and `HANDOVER.md` |
+| `87da208` | Fixed Ubuntu rotation scanout cropping (`host/henge_virtio_gpu.{h,c}`, `host/henge_virgl_worker.c`, `SessionView.swift`), isolated `simpledrm` from Xorg in `guest/install.sh`, and eliminated `ttyAMA0` repeat-key double-firing (`SerialTerminalEmulator.swift`) |
+| `57803d3` | Fixed detached-StikDebug `stderr` pipe watchdog deadlock (`O_NONBLOCK` + `poll(POLLOUT)` in `host/henge_platform.c`), coalesced `SerialTerminalCanvasView` responder sync asynchronously (`SerialTerminalEmulator.swift`), and hardened VirGL `IOSurface` swapchain resizes (`alloc_generation`, pre-resize ANGLE binding teardown, `SET_SCANOUT` re-blit, `IOSurfaceGetID()` cache in `host/henge_gpu_surface.{h,c}`, `host/henge_virgl_worker.c`, `scripts/apply_upstream_patches.py`) + unit tests (`tests/test_core.c`) |
+| `950e8e6` | Unlocked native guest **OpenGL ES 3.0** + `GL_ARB_uniform_buffer_object` by lifting `virgl_caps_v1.max_uniform_blocks` (`12 → 13`) in `henge_virgl_sanitize_caps()`, added ANGLE UBO/sample startup telemetry, attached rate-limited `GL_KHR_debug` error logging, and improved `VIRGL_CCMD_DRAW_VBO` failure dumps (`host/henge_virgl_worker.c`, `tests/test_core.c`) |
+| `f3ba67d`–`274d4a4` | **ANGLE Metal `wgpu` / WordCraft GPU Fix:** Patched `virglrenderer 1.2.0` (`vrend_renderer.c` in `scripts/patch_gpu_deps.py`) so `use_integer()` returns `true` and `vrend_create_vertex_elements_state()` populates `signed_int_bitmask`/`unsigned_int_bitmask` on GLES 3.0 (`!feat_gles31_vertex_attrib_binding`), resolving Metal `MTLAttributeFormatUInt -> float4` errors and verified running WordCraft natively on Apple A18 Pro GPU (`CI Run #46957807559` green) |
+| `HEAD` | **`v0.3.1` Final Release Prep:** Refreshed `.github/workflows/release.yml`, `README.md`, `PLAN.md`, and `HANDOVER.md` with all post-`29ff8c4` OpenGL ES 3.0, `wgpu`/integer vertex attribute, swapchain, rotation, terminal, and watchdog fixes ahead of tagging `v0.3.1` |
 
 ---
 
@@ -376,4 +381,4 @@ A complete 5-batch audit across all 42 repository files plus physical iPhone boo
 
 Copy and paste the following into your next session after publishing `v0.3.1`:
 
-> `@github-code-editor @GitHubCodeEditor Open venim1103/henge-linux and read HANDOVER.md. HengeLinux v0.3.1 (Two-Tier Metal GPU with live VirGL 3D via ANGLE Metal, isolated shared egl_blit_ctx, ES 3.0 wrap-mode & dual-source blend sanitization, tiered Jetsam VRAM floor, 16384-entry ATTACH_BACKING, opt-in dual-scanout, clean in-session VM restarts, full Ubuntu/Debian LXQt menu installer, modern CIDATA, safe Jetsam device presets, 4-tab launcher with unified status indicators, and grouped session top-bar inputs) is green in CI and ready for release. Let's plan the v0.3.2 / v0.4.0 roadmap.`
+> `@github-code-editor @GitHubCodeEditor Open venim1103/henge-linux and read HANDOVER.md. HengeLinux v0.3.1 (Two-Tier Metal GPU with live VirGL 3D via ANGLE Metal, native guest OpenGL ES 3.0 + UBOs, patched virglrenderer integer vertex attributes for wgpu/WordCraft, isolated shared egl_blit_ctx + alloc_generation/IOSurfaceGetID swapchains, ES 3.0 wrap-mode & dual-source blend sanitization, tiered Jetsam VRAM floor, 16384-entry ATTACH_BACKING, non-blocking stderr watchdog fix, async terminal responder sync, Ubuntu rotation/simpledrm/LXQt fixes, opt-in dual-scanout, clean in-session VM restarts, safe Jetsam device presets, and 4-tab launcher) is verified on iPhone A18 Pro hardware and ready for release. Let's plan the v0.3.2 / v0.4.0 roadmap.`
