@@ -222,6 +222,7 @@ struct HengeVirglWorker {
     GLuint                   blit_src_fbo;
     bool                     egl_supports_border_clamp;
     bool                     egl_supports_mirror_clamp;
+    bool                     egl_debug_armed;
     HengeEglCopyMetalSharedEventFn egl_copy_shared_event;
     HengeGlDebugMessageCallbackFn  gl_debug_msg_cb;
     HengeAngleSurfaceBinding surface_bindings[HENGE_VIRTIO_GPU_MAX_SCANOUTS][HENGE_GPU_SWAPCHAIN_SLOTS];
@@ -461,7 +462,7 @@ static bool angle_has_gl_extension(const char *exts_str, GLint num_exts, const c
 }
 
 static void angle_enable_debug_current(HengeVirglWorker *w) {
-    if (w == NULL || w->gl_debug_msg_cb == NULL) {
+    if (w == NULL || !w->egl_debug_armed || w->gl_debug_msg_cb == NULL) {
         return;
     }
     if (!glIsEnabled(HENGE_GL_DEBUG_OUTPUT)) {
@@ -642,7 +643,6 @@ static bool angle_init_metal_egl(HengeVirglWorker *w) {
         w->gl_debug_msg_cb =
             (HengeGlDebugMessageCallbackFn)eglGetProcAddress("glDebugMessageCallback");
     }
-    angle_enable_debug_current(w);
 
     /* Empirically probe ANGLE ES 3.0 sampler wrap-mode support so virgl_renderer_submit_cmd()
      * never triggers GL_INVALID_ENUM (1280) on PIPE_TEX_WRAP_CLAMP_TO_BORDER / MIRROR_CLAMP. */
@@ -1745,6 +1745,11 @@ static void *virgl_worker_thread_main(void *arg) {
         }
         if (egl_ok && virgl_renderer_init(w, flags, &w->virgl_cbs) == 0) {
             virgl_ok = true;
+            /* Arm GL_KHR_debug only after startup format/sampler probes complete so
+             * ANGLE's per-context validation message budget is reserved for runtime errors. */
+            w->egl_debug_armed = true;
+            w->logged_gl_debug = 0U;
+            angle_enable_debug_current(w);
             fprintf(stderr, "virgl-worker: initialized libvirglrenderer + ANGLE Metal on virgl_thread (flags=0x%x, vram=%u MiB)\n",
                     flags, w->vram_mib);
         } else {
