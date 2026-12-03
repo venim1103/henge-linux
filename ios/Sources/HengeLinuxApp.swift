@@ -565,6 +565,8 @@ struct HengeLinuxApp: App {
     private var shortGpuBackendLabel: String {
         switch jitClient.gpuBackend {
         case .virgl3D: return "VirGL 3D"
+        case .hybrid3D: return "Hybrid VK"
+        case .venusVulkan: return "Venus VK"
         case .virtioGpu2D: return "2D KMS"
         case .gop2D: return "2D GOP"
         }

@@ -397,10 +397,15 @@ def patch_virgl(virgl_root: Path) -> None:
                 r"dependency\s*\(\s*['\"]libdrm['\"]",
                 "dependency('libdrm', version : '>=2.4.50', required: false)",
             )
-            # Skip standalone vtest server binary when building static library for iOS
+            # Skip standalone vtest & virgl_render_server binaries when building static library for iOS
             mtxt = mtxt.replace("subdir('vtest')", "# HENGE_IOS_VIRGL: skip standalone vtest server")
+            mtxt = re.sub(
+                r"subdir\s*\(\s*['\"]server['\"]\s*\)",
+                "# HENGE_IOS_VIRGL: skip standalone virgl_render_server executable (iOS runs Venus in-process)",
+                mtxt,
+            )
             meson_build.write_text(mtxt, encoding="utf-8")
-            print(f"[gpu-patch] {meson_build}: disabled vtest & made libdrm optional for iOS static build")
+            print(f"[gpu-patch] {meson_build}: disabled vtest/server & made libdrm optional for iOS static build")
 
     # 2. Pitfall #4: ensure VIRGL_FORMAT_A8_UNORM is not dropped as unsupported on GLES/ANGLE
     for fmt_file in virgl_root.rglob("vrend_formats.c"):
@@ -593,6 +598,27 @@ def patch_virgl(virgl_root: Path) -> None:
                 vtxt = shim + vtxt
             vkr_file.write_text(vtxt, encoding="utf-8")
             print(f"[gpu-patch] {vkr_file}: added Darwin clock_nanosleep() shim")
+
+    # 8. Darwin/iOS socket flag fallbacks for src/proxy/proxy_socket.c:
+    #    virglrenderer 1.2.0 compiles src/proxy/ into libvirgl.a when Venus is enabled
+    #    even though iOS runs Venus strictly in-process without VIRGL_RENDERER_RENDER_SERVER.
+    for proxy_file in virgl_root.rglob("proxy_socket.c"):
+        ptxt = proxy_file.read_text(encoding="utf-8")
+        if "HENGE_DARWIN_SOCK_CLOEXEC" in ptxt:
+            continue
+        shim = (
+            "/* HENGE_DARWIN_SOCK_CLOEXEC: Darwin lacks Linux MSG_CMSG_CLOEXEC / SOCK_CLOEXEC */\n"
+            "#if defined(__APPLE__)\n"
+            "#ifndef MSG_CMSG_CLOEXEC\n"
+            "#define MSG_CMSG_CLOEXEC 0\n"
+            "#endif\n"
+            "#ifndef SOCK_CLOEXEC\n"
+            "#define SOCK_CLOEXEC 0\n"
+            "#endif\n"
+            "#endif\n\n"
+        )
+        proxy_file.write_text(shim + ptxt, encoding="utf-8")
+        print(f"[gpu-patch] {proxy_file}: added Darwin MSG_CMSG_CLOEXEC / SOCK_CLOEXEC fallbacks")
 
 
 def main() -> int:

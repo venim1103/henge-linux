@@ -385,18 +385,16 @@ Empirical probing on Apple A18 Pro (`fecd18f`) confirmed ANGLE Metal (`ANGLE 2.1
 #### Milestone 8.2 (Phase 4B — `v0.4.0` Release Target) — In-Process Venus + MoltenVK `1.4.x` (iOS 18.0–27+)
 *Target: Shipping hardware-accelerated Vulkan 1.3/1.4 & Vulkan Compute across all iOS 18.0–27+ devices.*
 
-- [ ] **iOS GPU Dependency Pipeline (`scripts/build_ios_gpu_deps.sh`, `scripts/patch_gpu_deps.py`, `.github/workflows/ci.yml`):**
-  - Pin upstream **`virglrenderer 1.2.x` / `main`** (never `0.10.4e`, avoiding `VK_MESA_venus_protocol` ABI mismatches) compiled with `-Dvenus=true -Drender-server=false -Ddrm=disabled -Dminigbm_allocation=false -Dvulkan-dload=true` + `Mako` in build venv.
-  - Apply Darwin/iOS patches: `8 MiB` pthread stack on `vkr_ring` threads (`pthread_attr_setstacksize`), `VK_EXT_external_memory_metal` interop hooks, and `GUEST` blob 16 KiB alignment staging fallback.
-  - Cross-compile **`MoltenVK.framework` (`1.4.2` / `1.4.3`)** for `arm64-apple-ios18.0` (pinning Vulkan headers ahead of `VK_KHR_portability_subset` removal), including the BDA deferred-release fix (`KhronosGroup/MoltenVK#2876`) and `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS = 0` compute watchdog guard.
-  - Embed `MoltenVK.framework` in `HengeLinux.app/Frameworks/` (`ios/project.yml`), update `ios-arm64-gpu-deps` CI cache keys, and record exact SHAs/licenses in `THIRD_PARTY_NOTICES.md`.
-- [ ] **Zero-Copy Metal Scanout & `willResignActive` Venus Gate (`host/henge_gpu_surface.{h,c}`, `host/henge_virgl_worker.{h,c}`, `scripts/apply_upstream_patches.py`, `ios/Sources/MetalLifecycleGuard.swift`):**
-  - Export Venus `SET_SCANOUT_BLOB` textures via `VK_EXT_external_memory_metal` (`id<MTLTexture>` + `MTLSharedEvent`) directly into `HengeGpuSwapchain` and `devices/fb_metal.m` (bypassing ANGLE).
-  - Wrap `vkQueueSubmit`, `vkQueueSubmit2`, and `vkQueuePresentKHR` in `-Dvulkan-dload=true` with `pthread_rwlock_t g_venus_gpu_gate` + `g_venus_paused`; drain active `VkDevice`s via `vkDeviceWaitIdle()` synchronously inside `MetalLifecycleGuard.pauseRendering()` (250 ms budget) on `willResignActive`.
-- [ ] **Jetsam Governance, Lazy Init & UI (`host/henge_txm_jit.{h,c}`, `ios/Sources/HengeVMBridge.{h,mm}`, `ios/Sources/GraphicsAndTelemetryUI.swift`, `guest/install.sh`):**
-  - Gate `HOST3D` `RESOURCE_CREATE_BLOB` with `henge_gpu_check_vram_budget()` (`320 MiB` / `64 MiB` tiered floor) and clamp host `VK_EXT_memory_budget` dynamically to `min(vram_cap, os_proc_available_memory() - 320 MiB)`.
-  - Initialize Vulkan lazily on first `CAPSET_VENUS` context; add `Hybrid VirGL + Vulkan` and `Venus Vulkan + Zink` (`VIRGL_RENDERER_NO_VIRGL`) modes + reserve tiers in `henge_gpu_ram_reserve_mib()`.
-  - Raise `Library/Caches/HengeShaders/` LRU budget from `64 MiB` to `128 MiB` (namespaced per driver/OS/GPU) and add `vulkan-virtio` / `mesa-vulkan-drivers` + `vulkaninfo` setup (with Debian 13 WSI guard) to `guest/install.sh`.
+- [x] **In-Process `virglrenderer` Venus Pipeline (`scripts/build_ios_gpu_deps.sh`, `scripts/patch_gpu_deps.py`, `ios/project.yml`, `.github/workflows/ci.yml`, `THIRD_PARTY_NOTICES.md`):**
+  - Compiled `virglrenderer 1.2.0` for `arm64-apple-ios18.0` with `-Dvenus=true -Dvulkan-dload=true -Drender-server=false -Dunstable-apis=true` + `Mako` in build venv, ISO C11 `8 MiB` `thrd_create` stacks, Darwin `clock_nanosleep` & `MSG_CMSG_CLOEXEC` shims, `@rpath/MoltenVK.framework/MoltenVK` loader redirection, partial GPU cache `restore-keys` + `.virgl-build-stamp`, and conditional `MoltenVK.framework` embedding in `HengeLinux.app/Frameworks/`.
+- [ ] **Bundled `MoltenVK.framework` (`1.4.2`/`1.4.3`) & `VK_EXT_external_memory_metal` Export (`scripts/build_ios_gpu_deps.sh`, `host/henge_virgl_worker.c`):**
+  - Automate cross-compiling or fetching pinned `MoltenVK.framework` (`1.4.2`/`1.4.3`, including BDA deferred-release fix `KhronosGroup/MoltenVK#2876`) in CI so `.ipa` ships `MoltenVK.framework` by default.
+  - Hook `VK_EXT_external_memory_metal` (`MTLTexture` + `MTLSharedEvent`) extraction in `SET_SCANOUT_BLOB` to publish live Venus scanout textures into `henge_gpu_swapchain_publish_metal_texture()`.
+- [x] **Zero-Copy Metal Scanout Plumbing & `willResignActive` Venus Gate (`host/henge_gpu_surface.{h,c}`, `host/henge_virgl_worker.{h,c}`, `scripts/apply_upstream_patches.py`, `ios/Sources/MetalLifecycleGuard.swift`):**
+  - Added direct `id<MTLTexture>` + `MTLSharedEvent` swapchain and presenter paths (`henge_gpu_swapchain_publish_metal_texture`, `hv_fb_display_set_metal_texture`, `devices/fb_metal.m`).
+  - Wrapped `vkQueueSubmit`, `vkQueueSubmit2`, and `vkQueuePresentKHR` via `henge_venus_get_instance_proc_addr` with `g_venus_gate_rw` + `g_venus_paused` (`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0`), drained synchronously via `vkDeviceWaitIdle()` inside `MetalLifecycleGuard.pauseRendering()` (250 ms budget).
+- [x] **Jetsam Governance, UI & Guest Vulkan Tools (`host/henge_txm_jit.c`, `ios/Sources/SelfDebugJITClient.swift`, `HengeVMBridge.{h,mm}`, `GraphicsAndTelemetryUI.swift`, `HengeLinuxApp.swift`, `guest/install.sh`, `tests/test_core.c`):**
+  - Added `henge_gpu_clamp_memory_budget()` clamping `VK_EXT_memory_budget` to `min(vram_cap, avail - 320 MiB)`, `Hybrid 3D` and `Venus Vulkan + Zink` display modes + RAM reserve tiers (`640/1024 MiB` and `512/896 MiB`), `128 MiB` shader cache ceiling, `isVenusVulkanActive`, guest `vulkan-virtio`/`vulkan-tools` + `henge-gl-zink` (with Debian 13 WSI guard), and unit tests (`CI Run #47192045592` green).
 - **Phase 4B (`v0.4.0`) Exit Gate (Physical iPhone A18 Pro + iOS 18 Device):**
   - `vulkaninfo --summary` enumerates `Virtio-GPU Venus (Apple ...)` reporting Vulkan `1.3`/`1.4`.
   - `vkcube` presents smoothly via zero-copy `SET_SCANOUT_BLOB`.
