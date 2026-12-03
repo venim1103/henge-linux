@@ -1175,6 +1175,13 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
     void (*on_reset)(struct HvVirtio *v);
     void *dev;""",
     )
+    patch_file(
+        virtio_h,
+        "hv_virtio_add_shm_region",
+        "void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_code, int nq, uint64_t features);",
+        """void hv_virtio_init(HvVirtio *v, HvMachine *m, int device_id, uint32_t class_code, int nq, uint64_t features);
+int hv_virtio_add_shm_region(HvVirtio *v, uint8_t shmid, int bar, uint64_t size);""",
+    )
     virtio_c = upstream / "devices/virtio.c"
     patch_file(
         virtio_c,
@@ -1185,6 +1192,41 @@ static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) 
         """    for (int i = 0; i < v->nq; i++) v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE};
     hv_pci_set_intx(&v->pci, 0);
     if (v->on_reset) v->on_reset(v);
+}""",
+    )
+    patch_file(
+        virtio_c,
+        "int hv_virtio_add_shm_region(",
+        """    add_cap(v, 0x70, 0x00, 2, NOTIFY, NOTIFY_MULT * HV_VIRTQ_MAX);
+    reset(v);
+}""",
+        """    add_cap(v, 0x70, 0x00, 2, NOTIFY, NOTIFY_MULT * HV_VIRTQ_MAX);
+    reset(v);
+}
+
+/* Attach a 64-bit prefetchable VirtIO 1.2 shared-memory BAR (e.g. BAR 2/3) and
+ * prepend a 24-byte VIRTIO_PCI_CAP_SHARED_MEMORY_CFG (cfg_type = 8) at 0x84. */
+int hv_virtio_add_shm_region(HvVirtio *v, uint8_t shmid, int bar, uint64_t size) {
+    if (!v || bar < 0 || bar > 4 || bar == BAR || size == 0 || (size & (size - 1)) != 0) {
+        return -1;
+    }
+    hv_pci_add_bar_flags(&v->pci, bar, size, 1, 1);
+    const uint8_t at = 0x84;
+    uint8_t *c = v->pci.config + at;
+    memset(c, 0, 24);
+    c[0] = 0x09;                       /* PCI_CAP_ID_VNDR */
+    c[1] = v->pci.config[0x34];        /* link ahead of existing cap chain */
+    c[2] = 24;                         /* sizeof(struct virtio_pci_cap64) */
+    c[3] = 8;                          /* VIRTIO_PCI_CAP_SHARED_MEMORY_CFG */
+    c[4] = (uint8_t)bar;
+    c[5] = shmid;
+    uint32_t len_lo = (uint32_t)(size & 0xffffffffull);
+    uint32_t len_hi = (uint32_t)(size >> 32);
+    memcpy(c + 12, &len_lo, 4);
+    memcpy(c + 20, &len_hi, 4);
+    v->pci.config[0x06] |= 0x10;       /* PCI_STATUS_CAP_LIST */
+    v->pci.config[0x34] = at;
+    return 0;
 }""",
     )
 
@@ -1492,6 +1534,7 @@ int hv_winvirt_is_virtio_gpu_virgl_ready(const HvWinVirt *b);""",
     HengeVirtioGpuDevice *gpu;
     HengeVirglWorker *worker;
     HvFbDisplay *fb;
+    uint64_t shm_bar_size;
     _Atomic uint64_t vgpu_gen;
     _Atomic int shutting_down;
 } HvVirtioGpuPci;
@@ -1500,6 +1543,40 @@ typedef struct HvVirtioGpuAsyncTag {
     HvVirtqElem elem;
     int queue;
 } HvVirtioGpuAsyncTag;
+
+static void vgpu_pci_config_write(HvPciDev *d) {
+    HvVirtio *v = d ? (HvVirtio *)d->opaque : NULL;
+    HvVirtioGpuPci *g = v ? (HvVirtioGpuPci *)v->dev : NULL;
+    if (!g || !v->m || g->shm_bar_size == 0ull) return;
+    if (hv_pci_mem_enabled(d)) {
+        uint64_t base = hv_pci_bar_addr(d, 2);
+        if (base >= WINVIRT_PCIE_HIGH_PA &&
+            base + g->shm_bar_size <= WINVIRT_PCIE_HIGH_PA + WINVIRT_PCIE_HIGH_SZ) {
+            henge_hostmem_set_window(&v->m->hostmem, base, g->shm_bar_size);
+        }
+    }
+}
+
+static int vgpu_hostmem_map(void *opaque,
+                            uint32_t res_id,
+                            uint64_t shm_offset,
+                            uint64_t size,
+                            void *host_ptr,
+                            uint32_t flags) {
+    HvVirtioGpuPci *g = (HvVirtioGpuPci *)opaque;
+    if (!g || !g->vio.m || !host_ptr) return -1;
+    return henge_hostmem_map(&g->vio.m->hostmem, res_id, shm_offset, size, (uint8_t *)host_ptr, flags);
+}
+
+static int vgpu_hostmem_unmap(void *opaque, uint32_t res_id) {
+    HvVirtioGpuPci *g = (HvVirtioGpuPci *)opaque;
+    if (!g || !g->vio.m) return -1;
+    int rc = henge_hostmem_unmap(&g->vio.m->hostmem, res_id);
+    if (rc == 0) {
+        hv_machine_hostmem_shootdown(g->vio.m);
+    }
+    return rc;
+}
 
 static void vgpu_sync_cursor0(HvVirtioGpuPci *g) {
     if (!g || !g->fb || !g->gpu) return;
@@ -1617,6 +1694,10 @@ static void vgpu_reset(HvVirtio *v) {
     HvVirtioGpuPci *g = v->dev;
     if (!g || !g->gpu) return;
     uint64_t next_gen = atomic_fetch_add_explicit(&g->vgpu_gen, 1ull, memory_order_acq_rel) + 1ull;
+    if (v->m && henge_hostmem_slot_count(&v->m->hostmem) > 0u) {
+        henge_hostmem_clear(&v->m->hostmem);
+        hv_machine_hostmem_shootdown(v->m);
+    }
     if (g->worker) {
         (void)henge_virgl_worker_enqueue_reset(g->worker, next_gen);
     }
@@ -1691,6 +1772,37 @@ static int vgpu_enqueue_async_cmd(HvVirtio *v, HvVirtioGpuPci *g, int q, const H
                 entries[i].host_ptr = (len > 0u) ? (const uint8_t *)hv_phys_ptr(v->m, addr, len) : NULL;
             }
         }
+    } else if (type == HENGE_VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB) {
+        /* struct virtio_gpu_resource_create_blob: hdr(24) + res_id(4) + blob_mem(4) + blob_flags(4) +
+         * nr_entries(4) + blob_id(8) + size(8) = 56B, followed by nr_entries * 16B mem_entry records. */
+        memset(stack_buf, 0, 32u);
+        hv_virtq_read(v, e, 24u, stack_buf, 32u);
+        payload = stack_buf;
+        payload_len = 32u;
+        memcpy(&nr_entries, stack_buf + 12u, 4u);
+        if (nr_entries > 16384u) {
+            free(tag);
+            return -1;
+        }
+        if (nr_entries > 0u) {
+            entries = calloc(nr_entries, sizeof(*entries));
+            if (!entries) {
+                free(tag);
+                return -1;
+            }
+            for (uint32_t i = 0u; i < nr_entries; i++) {
+                uint8_t mem_ent[16];
+                memset(mem_ent, 0, sizeof mem_ent);
+                hv_virtq_read(v, e, 56u + i * 16u, mem_ent, 16u);
+                uint64_t addr = 0;
+                uint32_t len = 0;
+                memcpy(&addr, mem_ent + 0, 8);
+                memcpy(&len, mem_ent + 8, 4);
+                entries[i].guest_addr = addr;
+                entries[i].length = len;
+                entries[i].host_ptr = (len > 0u) ? (const uint8_t *)hv_phys_ptr(v->m, addr, len) : NULL;
+            }
+        }
     } else if (type == HENGE_VIRTIO_GPU_CMD_SUBMIT_3D) {
         /* struct virtio_gpu_cmd_submit: hdr (24B) + size (4B) + padding (4B) = 32B header. */
         uint32_t cmd_size = 0u;
@@ -1724,6 +1836,8 @@ static int vgpu_enqueue_async_cmd(HvVirtio *v, HvVirtioGpuPci *g, int q, const H
             case HENGE_VIRTIO_GPU_CMD_GET_EDID:
             case HENGE_VIRTIO_GPU_CMD_RESOURCE_UNREF:
             case HENGE_VIRTIO_GPU_CMD_RESOURCE_DETACH_BACKING:
+            case HENGE_VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID:
+            case HENGE_VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB:
                 need = 4u;
                 break;
             case HENGE_VIRTIO_GPU_CMD_GET_CAPSET_INFO:
@@ -1733,6 +1847,7 @@ static int vgpu_enqueue_async_cmd(HvVirtio *v, HvVirtioGpuPci *g, int q, const H
                 need = 8u;
                 break;
             case HENGE_VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
+            case HENGE_VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB:
                 need = 16u;
                 break;
             case HENGE_VIRTIO_GPU_CMD_RESOURCE_FLUSH:
@@ -1750,6 +1865,7 @@ static int vgpu_enqueue_async_cmd(HvVirtio *v, HvVirtioGpuPci *g, int q, const H
                 need = 48u;
                 break;
             case HENGE_VIRTIO_GPU_CMD_CTX_CREATE:
+            case HENGE_VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
                 need = 72u;
                 break;
             default:
@@ -2045,14 +2161,22 @@ static HvVirtioGpuPci *henge_virtio_gpu_pci_create(HvMachine *m, HvPcie *bus, Hv
         memset(&wcfg, 0, sizeof wcfg);
         wcfg.gpu = gpu;
         wcfg.enable_virgl = true;
+        wcfg.enable_venus = false;
         wcfg.vram_mib = vram_mib;
         wcfg.callback_opaque = g;
         wcfg.on_complete = vgpu_worker_complete;
         wcfg.on_display_event = vgpu_worker_display_event;
+        wcfg.on_hostmem_map = vgpu_hostmem_map;
+        wcfg.on_hostmem_unmap = vgpu_hostmem_unmap;
         g->worker = henge_virgl_worker_create(&wcfg);
         if (g->worker && henge_virgl_worker_is_virgl_active(g->worker)) {
             pci_features = HENGE_VIRTIO_GPU_F_VIRGL |
                            HENGE_VIRTIO_GPU_F_EDID;
+            if (henge_virgl_worker_supports_blobs(g->worker)) {
+                pci_features |= HENGE_VIRTIO_GPU_F_RESOURCE_UUID |
+                                HENGE_VIRTIO_GPU_F_RESOURCE_BLOB |
+                                HENGE_VIRTIO_GPU_F_CONTEXT_INIT;
+            }
             num_capsets = henge_virgl_worker_num_capsets(g->worker);
             henge_virgl_register_active_worker(g->worker);
         } else if (g->worker) {
@@ -2066,14 +2190,26 @@ static HvVirtioGpuPci *henge_virtio_gpu_pci_create(HvMachine *m, HvPcie *bus, Hv
     g->vio.config_write = vgpu_config_write;
     g->vio.on_reset = vgpu_reset;
     g->vio.config_len = 16;
+    if (g->worker != NULL) {
+        /* 2 GiB 64-bit prefetchable HOST_VISIBLE SHM aperture on PCIe BAR 2/3 (zero host VA cost). */
+        g->shm_bar_size = 2ull << 30;
+        if (hv_virtio_add_shm_region(&g->vio, HENGE_VIRTIO_GPU_SHM_ID_HOST_VISIBLE, 2, g->shm_bar_size) == 0) {
+            g->vio.pci.on_config_write = vgpu_pci_config_write;
+        } else {
+            g->shm_bar_size = 0ull;
+        }
+    }
     uint32_t num_scanouts = (g_wv_gpu_num_scanouts >= 1u && g_wv_gpu_num_scanouts <= HENGE_VIRTIO_GPU_MAX_SCANOUTS)
         ? g_wv_gpu_num_scanouts
         : 1u;
     memcpy(g->vio.config + 8, &num_scanouts, 4);
     memcpy(g->vio.config + 12, &num_capsets, 4);
     hv_pcie_attach(bus, &g->vio.pci);
-    fprintf(stderr, "winvm: virtio-gpu (0x1af4:0x1050, mode=%d, virgl=%d, scanouts=%u, capsets=%u, vram=%u MiB, EDID 1024x768) attached on PCIe\\n",
-            (int)mode, (g->worker != NULL) ? 1 : 0, num_scanouts, num_capsets, vram_mib);
+    fprintf(stderr, "winvm: virtio-gpu (0x1af4:0x1050, mode=%d, virgl=%d, blobs=%d, shm_bar=%lluM, scanouts=%u, capsets=%u, vram=%u MiB, EDID 1024x768) attached on PCIe\\n",
+            (int)mode, (g->worker != NULL) ? 1 : 0,
+            (g->worker && henge_virgl_worker_supports_blobs(g->worker)) ? 1 : 0,
+            (unsigned long long)(g->shm_bar_size >> 20),
+            num_scanouts, num_capsets, vram_mib);
     return g;
 }
 
@@ -2083,6 +2219,9 @@ void hv_winvirt_destroy(HvWinVirt *b) {
     if (!b) return;
     if (b->vgpu) {
         atomic_store_explicit(&b->vgpu->shutting_down, 1, memory_order_release);
+        if (b->m) {
+            henge_hostmem_clear(&b->m->hostmem);
+        }
         if (b->vgpu->worker) {
             henge_virgl_worker_destroy(b->vgpu->worker);
             b->vgpu->worker = NULL;
@@ -3302,8 +3441,92 @@ void hv_pl011_detach(HvPl011 *u) {
 }""",
     )
 
-    # 10. core/machine.c & host/net_slirp.{h,c}: complete memory & thread teardown on VM stop
+    # 10. core/machine.{h,c}, core/mmu.c, core/memop.c & host/net_slirp.{h,c}:
+    #     complete memory & thread teardown on VM stop + Zero-VA-Reservation
+    #     VirtIO-GPU hostmem sparse blob table & 3-step cross-vCPU TLB shootdown.
+    machine_h = upstream / "core/machine.h"
+    patch_file(
+        machine_h,
+        '#include "henge_virtio_gpu.h"',
+        '#include "cpu.h"\n#include "jit_region.h"',
+        '#include "cpu.h"\n#include "jit_region.h"\n#include "henge_virtio_gpu.h"',
+    )
+    patch_file(
+        machine_h,
+        "HengeHostMemTable hostmem;",
+        """    HvRam ram[HV_MAX_RAM];
+    int nram;
+    HvRam *main_ram;     /* the largest region: guest RAM */
+    HvMmio mmio[HV_MAX_MMIO];
+    int nmmio;""",
+        """    HvRam ram[HV_MAX_RAM];
+    int nram;
+    HvRam *main_ram;     /* the largest region: guest RAM */
+    HengeHostMemTable hostmem; /* VirtIO-GPU 1.2 HOST_VISIBLE sparse blob table */
+    HvMmio mmio[HV_MAX_MMIO];
+    int nmmio;""",
+    )
+    patch_file(
+        machine_h,
+        "void hv_machine_hostmem_shootdown(HvMachine *m);",
+        "void hv_machine_kick_all(HvMachine *m);",
+        """void hv_machine_kick_all(HvMachine *m);
+void hv_machine_hostmem_shootdown(HvMachine *m);""",
+    )
+
     machine_c = upstream / "core/machine.c"
+    patch_file(
+        machine_c,
+        "henge_hostmem_init(&m->hostmem)",
+        """    pthread_mutex_init(&m->stw_mu, NULL);
+    pthread_cond_init(&m->stw_cv, NULL);""",
+        """    pthread_mutex_init(&m->stw_mu, NULL);
+    pthread_cond_init(&m->stw_cv, NULL);
+    if (henge_hostmem_init(&m->hostmem) != 0) return -1;""",
+    )
+    patch_file(
+        machine_c,
+        "void hv_machine_hostmem_shootdown(HvMachine *m)",
+        """void hv_machine_kick_all(HvMachine *m) {
+    if (m->stats_interval) m->stats.kick_src[2]++;
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i]) __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
+    __asm__ volatile("sev" ::: "memory");
+}""",
+        """void hv_machine_kick_all(HvMachine *m) {
+    if (m->stats_interval) m->stats.kick_src[2]++;
+    for (int i = 0; i < m->ncpus; i++)
+        if (m->cpus[i]) __atomic_store_n(&m->cpus[i]->exit_req, 1, __ATOMIC_SEQ_CST);
+    __asm__ volatile("sev" ::: "memory");
+}
+
+/* 3-step cross-vCPU TLB shootdown after unpublishing a hostmem blob slot:
+ * post HV_REQ_TLB_ALL -> kick all vCPUs -> wait for ack/park + even walk_seq parity. */
+void hv_machine_hostmem_shootdown(HvMachine *m) {
+    if (!m) return;
+    uint64_t seqs[HV_MAX_CPUS] = {0};
+    for (int i = 0; i < m->ncpus; i++) {
+        HvCpu *c = m->cpus[i];
+        if (!c || !c->pc_state) continue;
+        if (c == hv_self) {
+            hv_tlb_flush(c);
+        } else {
+            seqs[i] = hv_cpu_post(c, HV_REQ_TLB_ALL);
+        }
+    }
+    hv_machine_kick_all(m);
+    for (int i = 0; i < m->ncpus; i++) {
+        HvCpu *c = m->cpus[i];
+        if (!c || !c->pc_state || c == hv_self) continue;
+        if (seqs[i] != 0ull) {
+            hv_cpu_sync(hv_self, c, seqs[i]);
+        }
+        while ((__atomic_load_n(&c->pc_state->walk_seq, __ATOMIC_SEQ_CST) & 1u) != 0u) {
+            sched_yield();
+        }
+    }
+}""",
+    )
     patch_file(
         machine_c,
         "free(m->ram[i].whint);",
@@ -3333,6 +3556,7 @@ void hv_pl011_detach(HvPl011 *u) {
 }""",
         """void hv_machine_free(HvMachine *m) {
     if (!m) return;
+    henge_hostmem_destroy(&m->hostmem);
     hv_jit_region_close(&m->jit);
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
@@ -3358,6 +3582,128 @@ void hv_pl011_detach(HvPl011 *u) {
     free(m->xchained);
     memset(m, 0, sizeof *m);
 }""",
+    )
+    patch_file(
+        machine_c,
+        "henge_hostmem_lookup_inline(&m->hostmem, pa, len",
+        """void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
+    HvRam *r = hv_ram_lookup(m, pa);
+    if (!r || pa + len - r->pa > r->size) return NULL;
+    return r->host + (pa - r->pa);
+}""",
+        """void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
+    HvRam *r = hv_ram_lookup(m, pa);
+    if (r && pa + len - r->pa <= r->size) return r->host + (pa - r->pa);
+    uint8_t *hp = NULL;
+    if (henge_hostmem_lookup_inline(&m->hostmem, pa, len, &hp, NULL)) return hp;
+    return NULL;
+}""",
+    )
+    patch_file(
+        machine_c,
+        "HENGE_HOSTMEM_F_READONLY",
+        """        memcpy(r->host + off, buf, len);
+        return 0;
+    }
+    HvMmio *d = hv_mmio_lookup(m, pa);""",
+        """        memcpy(r->host + off, buf, len);
+        return 0;
+    }
+    uint8_t *hp = NULL;
+    uint32_t hflags = 0u;
+    if (henge_hostmem_lookup_inline(&m->hostmem, pa, len, &hp, &hflags)) {
+        if (!(hflags & HENGE_HOSTMEM_F_READONLY)) memcpy(hp, buf, len);
+        return 0;
+    }
+    HvMmio *d = hv_mmio_lookup(m, pa);""",
+    )
+
+    mmu_c = upstream / "core/mmu.c"
+    patch_file(
+        mmu_c,
+        "henge_hostmem_lookup_inline(&cpu->m->hostmem",
+        """    HvRam *ram = ram_of(cpu->m, w->pa);
+    if (!ram) return;
+    uint64_t page_pa = w->pa & ~PAGE_MASK;
+    if (page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return;""",
+        """    uint64_t page_pa = w->pa & ~PAGE_MASK;
+    HvRam *ram = ram_of(cpu->m, w->pa);
+    if (!ram) {
+        uint8_t *blob_host = NULL;
+        uint32_t blob_flags = 0u;
+        if (!henge_hostmem_lookup_inline(&cpu->m->hostmem, page_pa, PAGE_MASK + 1ull, &blob_host, &blob_flags))
+            return;
+        uint64_t page_va = va & ~PAGE_MASK;
+        int table = hv_tlb_table(cpu, el);
+        uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
+        if (!((page_va >> 55) & 1)) {
+            if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, table);
+            if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+        } else {
+            if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
+            if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
+        }
+        e->addend = (int64_t)((uint64_t)(uintptr_t)blob_host - page_va);
+        e->read_tag = w->r ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
+        e->write_tag = (w->w && !(blob_flags & HENGE_HOSTMEM_F_READONLY)) ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
+        if (cpu->m->watch_va && (cpu->m->watch_va & ~PAGE_MASK & 0x00ffffffffffffffull) == (page_va & 0x00ffffffffffffffull))
+            e->write_tag = HV_TLB_INVALID;
+        if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e->write_tag = HV_TLB_INVALID;
+        /* GPU hostmem blobs are strictly non-executable (no code_pages / page_gen allocation). */
+        e->exec_tag = HV_TLB_INVALID;
+        if ((cpu->sctlr_el1 & 1) && w->block_size > (1ull << HV_TLB_PAGE_BITS) && cpu->pc_state) {
+            if (w->block_size <= (1ull << 21)) {
+                uint32_t h = hv_large_2m_bit(page_va);
+                __atomic_or_fetch(&cpu->pc_state->large_2m_bloom[h >> 6], 1ull << (h & 63), __ATOMIC_RELAXED);
+            } else {
+                uint32_t h = hv_large_big_bit(page_va);
+                __atomic_or_fetch(&cpu->pc_state->large_big_bloom[h >> 6], 1ull << (h & 63), __ATOMIC_RELAXED);
+            }
+        }
+        return;
+    }
+    if (page_pa < ram->pa || page_pa + PAGE_MASK + 1 - ram->pa > ram->size) return;""",
+    )
+    patch_file(
+        mmu_c,
+        "if (!ram || !p)",
+        """    const uint32_t *p = hv_phys_ptr(cpu->m, w.pa, 4);
+    if (!p) {
+        hv_raise_abort(cpu, 1, va, HV_FSC_EXTERNAL, 0, 0, va);
+        return NULL;
+    }
+    HvRam *ram = hv_ram_lookup(cpu->m, w.pa);""",
+        """    HvRam *ram = hv_ram_lookup(cpu->m, w.pa);
+    const uint32_t *p = ram ? hv_phys_ptr(cpu->m, w.pa, 4) : NULL;
+    if (!ram || !p) {
+        hv_raise_abort(cpu, 1, va, HV_FSC_EXTERNAL, 0, 0, va);
+        return NULL;
+    }""",
+    )
+
+    memop_c = upstream / "core/memop.c"
+    patch_file(
+        memop_c,
+        "if (*host && ram)",
+        """    *host = hv_phys_ptr(cpu->m, pa, bytes);
+    if (*host) {
+        /* Same rule as other writes: drop translations made from this page. */
+        uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+        if (ram->code_pages[pg]) hv_invalidate_code(cpu->m, pa);
+    }""",
+        """    *host = hv_phys_ptr(cpu->m, pa, bytes);
+    if (*host && ram) {
+        /* Same rule as other writes: drop translations made from this page. */
+        uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
+        if (ram->code_pages[pg]) hv_invalidate_code(cpu->m, pa);
+    } else if (*host && !ram) {
+        uint32_t hflags = 0u;
+        if (henge_hostmem_lookup_inline(&cpu->m->hostmem, pa, bytes, NULL, &hflags) &&
+            (hflags & HENGE_HOSTMEM_F_READONLY)) {
+            *host = NULL;
+        }
+    }""",
     )
 
     net_slirp_h = upstream / "host/net_slirp.h"

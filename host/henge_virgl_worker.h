@@ -13,8 +13,9 @@
 extern "C" {
 #endif
 
-/* VirtIO-GPU header fence flag (VIRTIO_GPU_FLAG_FENCE). */
-#define HENGE_VIRTIO_GPU_FLAG_FENCE (1U << 0)
+/* VirtIO-GPU header flags (VIRTIO_GPU_FLAG_FENCE / INFO_RING_IDX). */
+#define HENGE_VIRTIO_GPU_FLAG_FENCE         (1U << 0)
+#define HENGE_VIRTIO_GPU_FLAG_INFO_RING_IDX (1U << 1)
 
 /*
  * Completion callback invoked on virgl_thread (NEVER while holding worker->mu)
@@ -28,20 +29,37 @@ typedef void (*HengeVirglCompleteFn)(void *opaque,
 
 /*
  * Display/cursor notification callback invoked on virgl_thread after
- * SET_SCANOUT, RESOURCE_FLUSH, or cursorq updates complete.
+ * SET_SCANOUT, SET_SCANOUT_BLOB, RESOURCE_FLUSH, or cursorq updates complete.
  */
 typedef void (*HengeVirglDisplayEventFn)(void *opaque,
                                          uint32_t scanout_id,
                                          bool is_cursor,
                                          bool force_full);
 
+/*
+ * Host-visible blob SHM mapping callbacks invoked on virgl_thread:
+ *   on_hostmem_map   -> inserts (res_id, shm_offset, size, host_ptr) into HvMachine Sparse Blob Table.
+ *   on_hostmem_unmap -> removes slot AND executes 3-step cross-vCPU TLB shootdown BEFORE returning.
+ */
+typedef int (*HengeVirglHostMemMapFn)(void *opaque,
+                                      uint32_t resource_id,
+                                      uint64_t shm_offset,
+                                      uint64_t size,
+                                      void *host_ptr,
+                                      uint32_t flags);
+typedef int (*HengeVirglHostMemUnmapFn)(void *opaque, uint32_t resource_id);
+
 typedef struct {
     HengeVirtioGpuDevice    *gpu;
     bool                     enable_virgl;
+    bool                     enable_venus;
+    bool                     defer_fences_for_test; /* Unit test hook: hold fences until signal_fence() */
     uint32_t                 vram_mib;
     void                    *callback_opaque;
     HengeVirglCompleteFn     on_complete;
     HengeVirglDisplayEventFn on_display_event;
+    HengeVirglHostMemMapFn   on_hostmem_map;
+    HengeVirglHostMemUnmapFn on_hostmem_unmap;
 } HengeVirglWorkerConfig;
 
 typedef struct {
@@ -85,8 +103,21 @@ void henge_virgl_worker_destroy(HengeVirglWorker *worker);
 /* Returns true if libvirglrenderer initialized successfully on virgl_thread. */
 bool henge_virgl_worker_is_virgl_active(const HengeVirglWorker *worker);
 
-/* Returns advertised capset count (2 when VirGL is active, 0 otherwise). */
+/* Returns true if in-process Venus Vulkan capset is initialized and active. */
+bool henge_virgl_worker_is_venus_active(const HengeVirglWorker *worker);
+
+/* Returns true if the linked virglrenderer runtime supports VirtIO-GPU 1.2 blobs & context_init. */
+bool henge_virgl_worker_supports_blobs(const HengeVirglWorker *worker);
+
+/* Returns advertised capset count (3 for VirGL+Venus, 2 for VirGL, 1 for Venus-only, 0 otherwise). */
 uint32_t henge_virgl_worker_num_capsets(const HengeVirglWorker *worker);
+
+/* Retire pending fences matching either the global timeline or a specific (ctx_id, ring_idx) ring. */
+void henge_virgl_worker_signal_fence(HengeVirglWorker *worker,
+                                     bool per_context,
+                                     uint32_t ctx_id,
+                                     uint8_t ring_idx,
+                                     uint64_t fence_id);
 
 /*
  * Non-blocking enqueue from guest vCPU trap (vgpu_notify). Copies payload and

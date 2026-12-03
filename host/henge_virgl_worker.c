@@ -19,6 +19,16 @@
 #if __has_include(<virglrenderer.h>)
 #include <virglrenderer.h>
 #define HENGE_WORKER_HAS_VIRGL 1
+#if defined(VIRGL_RENDERER_UNSTABLE_APIS) && defined(VIRGL_RENDERER_CALLBACKS_VERSION) && (VIRGL_RENDERER_CALLBACKS_VERSION >= 3)
+#define HENGE_WORKER_HAS_VIRGL_BLOBS 1
+#else
+#define HENGE_WORKER_HAS_VIRGL_BLOBS 0
+#endif
+#if HENGE_WORKER_HAS_VIRGL_BLOBS && defined(VIRGL_RENDERER_VENUS)
+#define HENGE_WORKER_HAS_VENUS 1
+#else
+#define HENGE_WORKER_HAS_VENUS 0
+#endif
 /* virglrenderer.h forward-declares struct virgl_box; define its standard 6x u32 layout. */
 struct virgl_box {
     uint32_t x, y, z;
@@ -35,6 +45,12 @@ struct virgl_box {
 
 #ifndef HENGE_WORKER_HAS_VIRGL
 #define HENGE_WORKER_HAS_VIRGL 0
+#endif
+#ifndef HENGE_WORKER_HAS_VIRGL_BLOBS
+#define HENGE_WORKER_HAS_VIRGL_BLOBS 0
+#endif
+#ifndef HENGE_WORKER_HAS_VENUS
+#define HENGE_WORKER_HAS_VENUS 0
 #endif
 #ifndef HENGE_WORKER_HAS_ANGLE_EGL
 #define HENGE_WORKER_HAS_ANGLE_EGL 0
@@ -144,6 +160,9 @@ typedef struct HengePendingFence {
     struct HengePendingFence *next;
     uint64_t                  fence_id;
     uint64_t                  generation;
+    uint32_t                  ctx_id;
+    uint8_t                   ring_idx;
+    bool                      per_context;
     void                     *cmd_tag;
     uint8_t                  *resp_bytes;
     size_t                    resp_len;
@@ -167,12 +186,17 @@ struct HengeVirglWorker {
     bool                     init_done;
     bool                     stop;
     bool                     enable_virgl;
+    bool                     enable_venus;
+    bool                     defer_fences_for_test;
     bool                     virgl_initialized;
+    bool                     venus_initialized;
     uint32_t                 vram_mib;
     HengeVirtioGpuDevice    *gpu;
     void                    *callback_opaque;
     HengeVirglCompleteFn     on_complete;
     HengeVirglDisplayEventFn on_display_event;
+    HengeVirglHostMemMapFn   on_hostmem_map;
+    HengeVirglHostMemUnmapFn on_hostmem_unmap;
 
     HengeWorkNode           *q_head;
     HengeWorkNode           *q_tail;
@@ -268,12 +292,78 @@ static void write_ctrl_hdr(uint8_t out[24],
                            uint32_t ctx_id,
                            uint8_t ring_idx) {
     memset(out, 0, 24U);
-    uint32_t rflags = flags & HENGE_VIRTIO_GPU_FLAG_FENCE;
+    uint32_t rflags = flags & (HENGE_VIRTIO_GPU_FLAG_FENCE | HENGE_VIRTIO_GPU_FLAG_INFO_RING_IDX);
     memcpy(out + 0U, &resp_type, 4U);
     memcpy(out + 4U, &rflags, 4U);
     memcpy(out + 8U, &fence_id, 8U);
     memcpy(out + 16U, &ctx_id, 4U);
     out[20] = ring_idx;
+}
+
+static void retire_fences(HengeVirglWorker *w,
+                          bool per_context,
+                          uint32_t ctx_id,
+                          uint8_t ring_idx,
+                          uint64_t fence_id) {
+    if (w == NULL) {
+        return;
+    }
+
+    HengePendingFence *ready_head = NULL;
+    HengePendingFence *ready_tail = NULL;
+    uint64_t retired = 0ULL;
+
+    pthread_mutex_lock(&w->fence_mu);
+    if (!per_context && fence_id > w->last_signaled_fence) {
+        w->last_signaled_fence = fence_id;
+    }
+    HengePendingFence **pp = &w->fence_head;
+    HengePendingFence *prev = NULL;
+    while (*pp != NULL) {
+        HengePendingFence *cur = *pp;
+        bool matches = per_context
+            ? (cur->per_context && cur->ctx_id == ctx_id && cur->ring_idx == ring_idx && cur->fence_id <= fence_id)
+            : (!cur->per_context && cur->fence_id <= fence_id);
+        if (matches) {
+            *pp = cur->next;
+            if (w->fence_tail == cur) {
+                w->fence_tail = prev;
+            }
+            if (w->fence_count > 0U) {
+                w->fence_count--;
+            }
+            cur->next = NULL;
+            if (ready_tail == NULL) {
+                ready_head = cur;
+                ready_tail = cur;
+            } else {
+                ready_tail->next = cur;
+                ready_tail = cur;
+            }
+            retired++;
+        } else {
+            prev = cur;
+            pp = &cur->next;
+        }
+    }
+    pthread_mutex_unlock(&w->fence_mu);
+
+    if (retired > 0ULL) {
+        pthread_mutex_lock(&w->mu);
+        w->fences_retired += retired;
+        w->cmds_completed += retired;
+        pthread_mutex_unlock(&w->mu);
+    }
+
+    while (ready_head != NULL) {
+        HengePendingFence *pf = ready_head;
+        ready_head = pf->next;
+        if (w->on_complete != NULL) {
+            w->on_complete(w->callback_opaque, pf->cmd_tag, pf->generation,
+                           pf->resp_bytes, pf->resp_len);
+        }
+        free_pending_fence(pf);
+    }
 }
 
 #if HENGE_WORKER_HAS_VIRGL
@@ -323,64 +413,17 @@ static void virgl_iov_clear_all(HengeVirglWorker *w) {
 }
 
 static void virgl_cb_write_fence(void *cookie, uint32_t fence) {
-    HengeVirglWorker *w = (HengeVirglWorker *)cookie;
-    if (w == NULL) {
-        return;
-    }
-
-    HengePendingFence *ready_head = NULL;
-    HengePendingFence *ready_tail = NULL;
-    uint64_t retired = 0ULL;
-
-    pthread_mutex_lock(&w->fence_mu);
-    if ((uint64_t)fence > w->last_signaled_fence) {
-        w->last_signaled_fence = (uint64_t)fence;
-    }
-    HengePendingFence **pp = &w->fence_head;
-    HengePendingFence *prev = NULL;
-    while (*pp != NULL) {
-        HengePendingFence *cur = *pp;
-        if (cur->fence_id <= (uint64_t)fence) {
-            *pp = cur->next;
-            if (w->fence_tail == cur) {
-                w->fence_tail = prev;
-            }
-            if (w->fence_count > 0U) {
-                w->fence_count--;
-            }
-            cur->next = NULL;
-            if (ready_tail == NULL) {
-                ready_head = cur;
-                ready_tail = cur;
-            } else {
-                ready_tail->next = cur;
-                ready_tail = cur;
-            }
-            retired++;
-        } else {
-            prev = cur;
-            pp = &cur->next;
-        }
-    }
-    pthread_mutex_unlock(&w->fence_mu);
-
-    if (retired > 0ULL) {
-        pthread_mutex_lock(&w->mu);
-        w->fences_retired += retired;
-        w->cmds_completed += retired;
-        pthread_mutex_unlock(&w->mu);
-    }
-
-    while (ready_head != NULL) {
-        HengePendingFence *pf = ready_head;
-        ready_head = pf->next;
-        if (w->on_complete != NULL) {
-            w->on_complete(w->callback_opaque, pf->cmd_tag, pf->generation,
-                           pf->resp_bytes, pf->resp_len);
-        }
-        free_pending_fence(pf);
-    }
+    retire_fences((HengeVirglWorker *)cookie, false, 0U, 0U, (uint64_t)fence);
 }
+
+#if HENGE_WORKER_HAS_VIRGL_BLOBS
+static void virgl_cb_write_context_fence(void *cookie,
+                                         uint32_t ctx_id,
+                                         uint32_t ring_idx,
+                                         uint64_t fence_id) {
+    retire_fences((HengeVirglWorker *)cookie, true, ctx_id, (uint8_t)(ring_idx & 0xFFU), fence_id);
+}
+#endif
 
 #if HENGE_WORKER_HAS_ANGLE_EGL
 static void henge_egl_blob_set(const void *key, EGLsizeiANDROID key_size,
@@ -942,13 +985,18 @@ static void complete_or_fence_cmd(HengeVirglWorker *w,
                                   uint32_t resp_type) {
     bool is_fenced = ((node->flags & HENGE_VIRTIO_GPU_FLAG_FENCE) != 0U) &&
                      (resp_type < 0x1200U);
+    bool is_per_ctx = is_fenced &&
+                      ((node->flags & HENGE_VIRTIO_GPU_FLAG_INFO_RING_IDX) != 0U) &&
+                      (node->ctx_id != 0U);
 
-#if HENGE_WORKER_HAS_VIRGL
-    if (is_fenced && w->virgl_initialized) {
+    if (is_fenced && (w->virgl_initialized || w->defer_fences_for_test)) {
         HengePendingFence *pf = calloc(1U, sizeof(*pf));
         if (pf != NULL) {
             pf->fence_id = node->fence_id;
             pf->generation = node->generation;
+            pf->ctx_id = node->ctx_id;
+            pf->ring_idx = node->ring_idx;
+            pf->per_context = is_per_ctx;
             pf->cmd_tag = node->cmd_tag;
             pf->resp_len = resp_len;
             if (resp_len > 0U) {
@@ -973,16 +1021,34 @@ static void complete_or_fence_cmd(HengeVirglWorker *w,
             w->fence_count++;
             pthread_mutex_unlock(&w->fence_mu);
 
-            if (virgl_renderer_create_fence((int)node->fence_id, node->ctx_id) == 0) {
+            if (w->defer_fences_for_test && !w->virgl_initialized) {
+                return;
+            }
+#if HENGE_WORKER_HAS_VIRGL
+            int fence_rc = -1;
+#if HENGE_WORKER_HAS_VIRGL_BLOBS
+            if (is_per_ctx) {
+                fence_rc = virgl_renderer_context_create_fence(
+                    node->ctx_id, VIRGL_RENDERER_FENCE_FLAG_MERGEABLE,
+                    (uint32_t)node->ring_idx, node->fence_id);
+            } else {
+                fence_rc = virgl_renderer_create_fence((int)node->fence_id, node->ctx_id);
+            }
+#else
+            if (!is_per_ctx) {
+                fence_rc = virgl_renderer_create_fence((int)node->fence_id, node->ctx_id);
+            }
+#endif
+            if (fence_rc == 0) {
                 virgl_renderer_poll();
                 return;
             }
-            /* Fallback: virgl_renderer_create_fence rejected -> retire immediately. */
-            virgl_cb_write_fence(w, (uint32_t)node->fence_id);
+            /* Fallback: virgl_renderer fence creation rejected -> retire immediately. */
+            retire_fences(w, is_per_ctx, node->ctx_id, node->ring_idx, node->fence_id);
             return;
+#endif
         }
     }
-#endif
 
     pthread_mutex_lock(&w->mu);
     w->cmds_completed++;
@@ -1086,21 +1152,36 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 : 0U;
             resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
                 w->gpu, node->cmd_type, node->ctx_id, 0U, 0U, 0U, 0U, 0U, NULL, 0U);
-            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_CAPSET_INFO && cap_index < 2U) {
-                uint32_t capset_id = (cap_index == 0U)
-                    ? HENGE_VIRTIO_GPU_CAPSET_VIRGL
-                    : HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
+            uint32_t cap_ids[3];
+            uint32_t ncaps = 0U;
+            HengeVirtioGpuConfig gcfg;
+            memset(&gcfg, 0, sizeof(gcfg));
+            (void)henge_virtio_gpu_get_config(w->gpu, &gcfg);
+            if ((gcfg.capset_mask & (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL)) != 0U) {
+                cap_ids[ncaps++] = HENGE_VIRTIO_GPU_CAPSET_VIRGL;
+            }
+            if ((gcfg.capset_mask & (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL2)) != 0U) {
+                cap_ids[ncaps++] = HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
+            }
+            if ((gcfg.capset_mask & (1U << HENGE_VIRTIO_GPU_CAPSET_VENUS)) != 0U &&
+                (w->venus_initialized || !w->virgl_initialized)) {
+                cap_ids[ncaps++] = HENGE_VIRTIO_GPU_CAPSET_VENUS;
+            }
+            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_CAPSET_INFO && cap_index < ncaps) {
+                uint32_t capset_id = cap_ids[cap_index];
                 uint32_t max_ver = 0U;
                 uint32_t max_size = 0U;
 #if HENGE_WORKER_HAS_VIRGL
                 if (w->virgl_initialized) {
                     virgl_renderer_get_cap_set(capset_id, &max_ver, &max_size);
                 } else {
-                    max_ver = (capset_id == HENGE_VIRTIO_GPU_CAPSET_VIRGL2) ? 2U : 1U;
+                    max_ver = (capset_id == HENGE_VIRTIO_GPU_CAPSET_VENUS) ? 0U
+                            : (capset_id == HENGE_VIRTIO_GPU_CAPSET_VIRGL2) ? 2U : 1U;
                     max_size = 64U;
                 }
 #else
-                max_ver = (capset_id == HENGE_VIRTIO_GPU_CAPSET_VIRGL2) ? 2U : 1U;
+                max_ver = (capset_id == HENGE_VIRTIO_GPU_CAPSET_VENUS) ? 0U
+                        : (capset_id == HENGE_VIRTIO_GPU_CAPSET_VIRGL2) ? 2U : 1U;
                 max_size = 64U;
 #endif
                 heap_resp = calloc(1U, 24U + 16U);
@@ -1133,7 +1214,9 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 w->gpu, node->cmd_type, node->ctx_id, 0U, 0U, 0U, 0U, 0U, NULL, 0U);
             if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_CAPSET &&
                 (capset_id == HENGE_VIRTIO_GPU_CAPSET_VIRGL ||
-                 capset_id == HENGE_VIRTIO_GPU_CAPSET_VIRGL2)) {
+                 capset_id == HENGE_VIRTIO_GPU_CAPSET_VIRGL2 ||
+                 (capset_id == HENGE_VIRTIO_GPU_CAPSET_VENUS &&
+                  (w->venus_initialized || !w->virgl_initialized)))) {
                 uint32_t max_ver = 0U;
                 uint32_t max_size = 64U;
 #if HENGE_WORKER_HAS_VIRGL
@@ -1153,22 +1236,25 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                     if (w->virgl_initialized && max_size > 0U) {
                         virgl_renderer_fill_caps(capset_id, capset_ver, heap_resp + 24U);
 #if HENGE_WORKER_HAS_ANGLE_EGL
-                        uint32_t orig_dual = (max_size >= 308U) ? read_le32(heap_resp + 24U + 276U) : 0U;
-                        uint32_t orig_ubos = (max_size >= 308U) ? read_le32(heap_resp + 24U + 296U) : 0U;
-                        bool caps_mod = henge_virgl_sanitize_caps(heap_resp + 24U, (size_t)max_size);
-                        if (w->logged_caps_sanitized < 2U && max_size >= 308U) {
-                            w->logged_caps_sanitized++;
-                            uint32_t bset = read_le32(heap_resp + 24U + 260U);
-                            uint32_t glsl_lvl = read_le32(heap_resp + 24U + 264U);
-                            uint32_t max_so = read_le32(heap_resp + 24U + 272U);
-                            uint32_t new_dual = read_le32(heap_resp + 24U + 276U);
-                            uint32_t max_rt = read_le32(heap_resp + 24U + 280U);
-                            uint32_t max_smp = read_le32(heap_resp + 24U + 284U);
-                            uint32_t max_tbo = read_le32(heap_resp + 24U + 292U);
-                            uint32_t new_ubos = read_le32(heap_resp + 24U + 296U);
-                            fprintf(stderr, "virgl-worker: capset=%u size=%u mod=%d glsl=%u bset=0x%08x rt=%u smp=%u so=%u tbo=%u dual=%u->%u ubos=%u->%u\n",
-                                    capset_id, max_size, caps_mod ? 1 : 0, glsl_lvl, bset,
-                                    max_rt, max_smp, max_so, max_tbo, orig_dual, new_dual, orig_ubos, new_ubos);
+                        /* Only apply ANGLE ES 3.0 sanitization to VirGL capsets; never mutate Venus caps. */
+                        if (capset_id != HENGE_VIRTIO_GPU_CAPSET_VENUS) {
+                            uint32_t orig_dual = (max_size >= 308U) ? read_le32(heap_resp + 24U + 276U) : 0U;
+                            uint32_t orig_ubos = (max_size >= 308U) ? read_le32(heap_resp + 24U + 296U) : 0U;
+                            bool caps_mod = henge_virgl_sanitize_caps(heap_resp + 24U, (size_t)max_size);
+                            if (w->logged_caps_sanitized < 2U && max_size >= 308U) {
+                                w->logged_caps_sanitized++;
+                                uint32_t bset = read_le32(heap_resp + 24U + 260U);
+                                uint32_t glsl_lvl = read_le32(heap_resp + 24U + 264U);
+                                uint32_t max_so = read_le32(heap_resp + 24U + 272U);
+                                uint32_t new_dual = read_le32(heap_resp + 24U + 276U);
+                                uint32_t max_rt = read_le32(heap_resp + 24U + 280U);
+                                uint32_t max_smp = read_le32(heap_resp + 24U + 284U);
+                                uint32_t max_tbo = read_le32(heap_resp + 24U + 292U);
+                                uint32_t new_ubos = read_le32(heap_resp + 24U + 296U);
+                                fprintf(stderr, "virgl-worker: capset=%u size=%u mod=%d glsl=%u bset=0x%08x rt=%u smp=%u so=%u tbo=%u dual=%u->%u ubos=%u->%u\n",
+                                        capset_id, max_size, caps_mod ? 1 : 0, glsl_lvl, bset,
+                                        max_rt, max_smp, max_so, max_tbo, orig_dual, new_dual, orig_ubos, new_ubos);
+                            }
                         }
 #endif
                     }
@@ -1192,6 +1278,9 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             uint32_t nlen = (node->payload != NULL && node->payload_len >= 4U)
                 ? read_le32(node->payload + 0U)
                 : 0U;
+            uint32_t context_init = (node->payload != NULL && node->payload_len >= 8U)
+                ? read_le32(node->payload + 4U)
+                : 0U;
             char debug_name[65];
             memset(debug_name, 0, sizeof(debug_name));
             if (nlen > 64U) {
@@ -1203,11 +1292,21 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 snprintf(debug_name, sizeof(debug_name), "henge-ctx-%u", node->ctx_id);
                 nlen = (uint32_t)strlen(debug_name);
             }
-            resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
-                w->gpu, node->cmd_type, node->ctx_id, 0U, 0U, 0U, 0U, 0U, NULL, 0U);
+            resp_type = (uint32_t)henge_virtio_gpu_ctx_create(w->gpu, node->ctx_id, context_init);
 #if HENGE_WORKER_HAS_VIRGL
             if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized) {
-                if (virgl_renderer_context_create(node->ctx_id, nlen, debug_name) != 0) {
+                int ctx_rc = 0;
+#if HENGE_WORKER_HAS_VIRGL_BLOBS
+                if (context_init != 0U) {
+                    ctx_rc = virgl_renderer_context_create_with_flags(
+                        node->ctx_id, context_init, nlen, debug_name);
+                } else {
+                    ctx_rc = virgl_renderer_context_create(node->ctx_id, nlen, debug_name);
+                }
+#else
+                ctx_rc = virgl_renderer_context_create(node->ctx_id, nlen, debug_name);
+#endif
+                if (ctx_rc != 0) {
                     (void)henge_virtio_gpu_process_ctrl(
                         w->gpu, HENGE_VIRTIO_GPU_CMD_CTX_DESTROY, node->ctx_id, 0U, 0U, 0U, 0U, 0U, NULL, 0U);
                     resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
@@ -1349,16 +1448,26 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             uint32_t res_id = (node->payload != NULL && node->payload_len >= 4U)
                 ? read_le32(node->payload)
                 : 0U;
+            bool was_mapped = henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, NULL);
             bool was_scanout0 = (res_id != 0U &&
                                  res_id == henge_virtio_gpu_scanout_resource(w->gpu, 0U));
             HengeGpuCursorState cur_st;
             bool was_cursor0 = (res_id != 0U &&
                                 henge_virtio_gpu_get_cursor_state(w->gpu, 0U, &cur_st) == 0 &&
                                 cur_st.resource_id == res_id);
+            if (was_mapped && w->on_hostmem_unmap != NULL) {
+                /* Execute 3-step cross-vCPU TLB shootdown BEFORE virglrenderer frees host memory. */
+                (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
+            }
             resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
                 w->gpu, node->cmd_type, node->ctx_id, res_id, 0U, 0U, 0U, 0U, NULL, 0U);
 #if HENGE_WORKER_HAS_VIRGL
             if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized) {
+#if HENGE_WORKER_HAS_VIRGL_BLOBS
+                if (was_mapped) {
+                    (void)virgl_renderer_resource_unmap(res_id);
+                }
+#endif
                 struct iovec *detached = NULL;
                 int detached_n = 0;
                 virgl_renderer_resource_detach_iov((int)res_id, &detached, &detached_n);
@@ -1371,6 +1480,196 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             }
             if (was_cursor0 && w->on_display_event != NULL) {
                 w->on_display_event(w->callback_opaque, 0U, true, false);
+            }
+            write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+            break;
+        }
+
+        case HENGE_VIRTIO_GPU_CMD_RESOURCE_ASSIGN_UUID: {
+            uint32_t res_id = (node->payload != NULL && node->payload_len >= 4U)
+                ? read_le32(node->payload)
+                : 0U;
+            uint8_t uuid[16];
+            memset(uuid, 0, sizeof(uuid));
+            resp_type = (uint32_t)henge_virtio_gpu_assign_uuid(w->gpu, res_id, uuid);
+            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_RESOURCE_UUID) {
+                heap_resp = calloc(1U, 24U + 16U);
+                if (heap_resp != NULL) {
+                    write_ctrl_hdr(heap_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+                    memcpy(heap_resp + 24U, uuid, 16U);
+                    resp_ptr = heap_resp;
+                    resp_len = 24U + 16U;
+                } else {
+                    resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                    write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+                }
+            } else {
+                write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+            }
+            break;
+        }
+
+        case HENGE_VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: {
+            /* Payload after 24B hdr: resource_id(4), blob_mem(4), blob_flags(4), nr_entries(4), blob_id(8), size(8) = 32B. */
+            if (node->payload == NULL || node->payload_len < 32U) {
+                resp_type = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+            } else {
+                uint32_t res_id = read_le32(node->payload + 0U);
+                uint32_t blob_mem = read_le32(node->payload + 4U);
+                uint32_t blob_flags = read_le32(node->payload + 8U);
+                uint64_t blob_id = read_le64(node->payload + 16U);
+                uint64_t size = read_le64(node->payload + 24U);
+                resp_type = (uint32_t)henge_virtio_gpu_create_blob(
+                    w->gpu, node->ctx_id, res_id, blob_mem, blob_flags, blob_id, size);
+                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
+                    node->backing_count > 0U && node->backing != NULL) {
+                    (void)henge_virtio_gpu_attach_backing(w->gpu, res_id, node->backing, node->backing_count);
+                }
+#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
+                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized) {
+                    struct iovec *iovs = NULL;
+                    int valid_iovs = 0;
+                    if (node->backing_count > 0U && node->backing != NULL) {
+                        iovs = calloc((size_t)node->backing_count, sizeof(*iovs));
+                        if (iovs != NULL) {
+                            for (uint32_t i = 0U; i < node->backing_count; i++) {
+                                if (node->backing[i].host_ptr != NULL && node->backing[i].length > 0U) {
+                                    iovs[valid_iovs].iov_base = (void *)(uintptr_t)node->backing[i].host_ptr;
+                                    iovs[valid_iovs].iov_len = (size_t)node->backing[i].length;
+                                    valid_iovs++;
+                                }
+                            }
+                        }
+                    }
+                    struct virgl_renderer_resource_create_blob_args bargs;
+                    memset(&bargs, 0, sizeof(bargs));
+                    bargs.res_handle = res_id;
+                    bargs.ctx_id = node->ctx_id;
+                    bargs.blob_mem = blob_mem;
+                    bargs.blob_flags = blob_flags;
+                    bargs.blob_id = blob_id;
+                    bargs.size = size;
+                    bargs.iovecs = (valid_iovs > 0) ? iovs : NULL;
+                    bargs.num_iovs = (uint32_t)valid_iovs;
+                    int brc = virgl_renderer_resource_create_blob(&bargs);
+                    if (brc == 0) {
+                        if (valid_iovs > 0) {
+                            virgl_iov_replace(w, res_id, iovs, valid_iovs);
+                        } else {
+                            free(iovs);
+                        }
+                    } else {
+                        free(iovs);
+                        (void)henge_virtio_gpu_process_ctrl(
+                            w->gpu, HENGE_VIRTIO_GPU_CMD_RESOURCE_UNREF, 0U, res_id, 0U, 0U, 0U, 0U, NULL, 0U);
+                        resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                    }
+                }
+#endif
+            }
+            write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+            break;
+        }
+
+        case HENGE_VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB: {
+            /* Payload after 24B hdr: resource_id(4), padding(4), offset(8) = 16B. */
+            if (node->payload == NULL || node->payload_len < 16U) {
+                resp_type = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+                write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+            } else {
+                uint32_t res_id = read_le32(node->payload + 0U);
+                uint64_t shm_off = read_le64(node->payload + 8U);
+                uint32_t map_info = HENGE_VIRTIO_GPU_MAP_CACHE_CACHED;
+                resp_type = (uint32_t)henge_virtio_gpu_map_blob(w->gpu, res_id, shm_off, &map_info);
+                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO) {
+                    void *host_ptr = NULL;
+                    uint64_t map_size = 0ULL;
+                    (void)henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, &map_size);
+#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
+                    if (w->virgl_initialized) {
+                        if (virgl_renderer_resource_map(res_id, &host_ptr, &map_size) != 0 ||
+                            host_ptr == NULL || map_size == 0ULL) {
+                            (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
+                            resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+                        }
+                    }
+#endif
+                    if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO &&
+                        w->on_hostmem_map != NULL && host_ptr != NULL && map_size > 0ULL) {
+                        if (w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U) != 0) {
+#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
+                            if (w->virgl_initialized) {
+                                (void)virgl_renderer_resource_unmap(res_id);
+                            }
+#endif
+                            (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
+                            resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                        }
+                    }
+                }
+                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO) {
+                    heap_resp = calloc(1U, 24U + 8U);
+                    if (heap_resp != NULL) {
+                        write_ctrl_hdr(heap_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+                        memcpy(heap_resp + 24U, &map_info, 4U);
+                        resp_ptr = heap_resp;
+                        resp_len = 24U + 8U;
+                    } else {
+                        resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                        write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+                    }
+                } else {
+                    write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+                }
+            }
+            break;
+        }
+
+        case HENGE_VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB: {
+            uint32_t res_id = (node->payload != NULL && node->payload_len >= 4U)
+                ? read_le32(node->payload)
+                : 0U;
+            if (henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, NULL)) {
+                if (w->on_hostmem_unmap != NULL) {
+                    /* 3-step cross-vCPU TLB shootdown BEFORE virgl_renderer_resource_unmap(). */
+                    (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
+                }
+#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
+                if (w->virgl_initialized) {
+                    (void)virgl_renderer_resource_unmap(res_id);
+                }
+#endif
+            }
+            resp_type = (uint32_t)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
+            write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+            break;
+        }
+
+        case HENGE_VIRTIO_GPU_CMD_SET_SCANOUT_BLOB: {
+            /* Payload after 24B hdr: rect(16), scanout_id(4), resource_id(4), width(4), height(4),
+             * format(4), padding(4), strides[4](16), offsets[4](16) = 72B. */
+            if (node->payload == NULL || node->payload_len < 72U) {
+                resp_type = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+            } else {
+                uint32_t rx = read_le32(node->payload + 0U);
+                uint32_t ry = read_le32(node->payload + 4U);
+                uint32_t rw = read_le32(node->payload + 8U);
+                uint32_t rh = read_le32(node->payload + 12U);
+                uint32_t scanout_id = read_le32(node->payload + 16U);
+                uint32_t res_id = read_le32(node->payload + 20U);
+                uint32_t b_w = read_le32(node->payload + 24U);
+                uint32_t b_h = read_le32(node->payload + 28U);
+                uint32_t fmt = read_le32(node->payload + 32U);
+                uint32_t stride0 = read_le32(node->payload + 40U);
+                uint32_t offset0 = read_le32(node->payload + 56U);
+                uint32_t eff_w = (rw > 0U) ? rw : b_w;
+                uint32_t eff_h = (rh > 0U) ? rh : b_h;
+                resp_type = (uint32_t)henge_virtio_gpu_set_scanout_blob(
+                    w->gpu, scanout_id, res_id, rx, ry, eff_w, eff_h, fmt, stride0, offset0);
+                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
+                    scanout_id == 0U && w->on_display_event != NULL) {
+                    w->on_display_event(w->callback_opaque, 0U, false, true);
+                }
             }
             write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
             break;
@@ -1530,15 +1829,17 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                         } else {
                             memcpy(aligned_cmd, cmd_buf, cmd_bytes);
 #if HENGE_WORKER_HAS_ANGLE_EGL
-                            uint32_t sanitized = henge_virgl_sanitize_cmd_stream(
-                                aligned_cmd, (size_t)(cmd_bytes / 4U),
-                                w->egl_supports_border_clamp, w->egl_supports_mirror_clamp);
-                            uint32_t blend_sanitized = henge_virgl_sanitize_blend_stream(
-                                aligned_cmd, (size_t)(cmd_bytes / 4U));
-                            if ((sanitized > 0U || blend_sanitized > 0U) && w->logged_sanitized < 4U) {
-                                w->logged_sanitized++;
-                                fprintf(stderr, "virgl-worker: sanitized %u sampler wrap(s) + %u dual-src blend(s) for ES 3.0 (ctx=%u)\n",
-                                        sanitized, blend_sanitized, node->ctx_id);
+                            if (henge_virtio_gpu_context_capset(w->gpu, node->ctx_id) != HENGE_VIRTIO_GPU_CAPSET_VENUS) {
+                                uint32_t sanitized = henge_virgl_sanitize_cmd_stream(
+                                    aligned_cmd, (size_t)(cmd_bytes / 4U),
+                                    w->egl_supports_border_clamp, w->egl_supports_mirror_clamp);
+                                uint32_t blend_sanitized = henge_virgl_sanitize_blend_stream(
+                                    aligned_cmd, (size_t)(cmd_bytes / 4U));
+                                if ((sanitized > 0U || blend_sanitized > 0U) && w->logged_sanitized < 4U) {
+                                    w->logged_sanitized++;
+                                    fprintf(stderr, "virgl-worker: sanitized %u sampler wrap(s) + %u dual-src blend(s) for ES 3.0 (ctx=%u)\n",
+                                            sanitized, blend_sanitized, node->ctx_id);
+                                }
                             }
 #endif
                             int rc_sub = virgl_renderer_submit_cmd(aligned_cmd, (int)node->ctx_id, (int)(cmd_bytes / 4U));
@@ -1726,32 +2027,53 @@ static void *virgl_worker_thread_main(void *arg) {
 
 #if HENGE_WORKER_HAS_VIRGL
     bool virgl_ok = false;
-    if (w->enable_virgl) {
+    bool venus_ok = false;
+    if (w->enable_virgl || w->enable_venus) {
         /* virgl_renderer_init() stores the callbacks pointer without copying it, so
          * the struct must live on the heap inside HengeVirglWorker for the full lifetime. */
         memset(&w->virgl_cbs, 0, sizeof(w->virgl_cbs));
+#if HENGE_WORKER_HAS_VIRGL_BLOBS
+        w->virgl_cbs.version = 3;
+        w->virgl_cbs.write_context_fence = virgl_cb_write_context_fence;
+#else
         w->virgl_cbs.version = 1;
+#endif
         w->virgl_cbs.write_fence = virgl_cb_write_fence;
 
         /* Keep all virglrenderer + ANGLE Metal GL calls strictly single-threaded on virgl_thread
          * (VIRGL_RENDERER_THREAD_SYNC spawns a second thread that collides on EGLSurface). */
         int flags = VIRGL_RENDERER_USE_GLES;
+#if HENGE_WORKER_HAS_VENUS
+        if (w->enable_venus) {
+            flags |= VIRGL_RENDERER_VENUS;
+#if defined(VIRGL_RENDERER_NO_VIRGL)
+            if (!w->enable_virgl) {
+                flags |= VIRGL_RENDERER_NO_VIRGL;
+            }
+#endif
+        }
+#endif
 #if HENGE_WORKER_HAS_ANGLE_EGL
-        bool egl_ok = angle_init_metal_egl(w);
-        if (egl_ok) {
+        bool egl_ok = w->enable_virgl ? angle_init_metal_egl(w) : true;
+        if (egl_ok && w->enable_virgl) {
             w->virgl_cbs.create_gl_context = virgl_cb_create_gl_context;
             w->virgl_cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
             w->virgl_cbs.make_current = virgl_cb_make_current;
         }
         if (egl_ok && virgl_renderer_init(w, flags, &w->virgl_cbs) == 0) {
             virgl_ok = true;
+#if HENGE_WORKER_HAS_VENUS
+            venus_ok = w->enable_venus;
+#endif
             /* Arm GL_KHR_debug only after startup format/sampler probes complete so
              * ANGLE's per-context validation message budget is reserved for runtime errors. */
-            w->egl_debug_armed = true;
-            w->logged_gl_debug = 0U;
-            angle_enable_debug_current(w);
-            fprintf(stderr, "virgl-worker: initialized libvirglrenderer + ANGLE Metal on virgl_thread (flags=0x%x, vram=%u MiB)\n",
-                    flags, w->vram_mib);
+            if (w->enable_virgl) {
+                w->egl_debug_armed = true;
+                w->logged_gl_debug = 0U;
+                angle_enable_debug_current(w);
+            }
+            fprintf(stderr, "virgl-worker: initialized libvirglrenderer + ANGLE Metal on virgl_thread (flags=0x%x, venus=%d, vram=%u MiB)\n",
+                    flags, venus_ok ? 1 : 0, w->vram_mib);
         } else {
             angle_teardown_metal_egl(w);
             fprintf(stderr, "virgl-worker: ANGLE Metal / virgl_renderer_init failed; staying on 2D KMS fallback\n");
@@ -1759,8 +2081,11 @@ static void *virgl_worker_thread_main(void *arg) {
 #else
         if (virgl_renderer_init(w, flags, &w->virgl_cbs) == 0) {
             virgl_ok = true;
-            fprintf(stderr, "virgl-worker: initialized libvirglrenderer on dedicated virgl_thread (flags=0x%x, vram=%u MiB)\n",
-                    flags, w->vram_mib);
+#if HENGE_WORKER_HAS_VENUS
+            venus_ok = w->enable_venus;
+#endif
+            fprintf(stderr, "virgl-worker: initialized libvirglrenderer on dedicated virgl_thread (flags=0x%x, venus=%d, vram=%u MiB)\n",
+                    flags, venus_ok ? 1 : 0, w->vram_mib);
         } else {
             fprintf(stderr, "virgl-worker: virgl_renderer_init failed; staying on 2D KMS fallback\n");
         }
@@ -1768,10 +2093,12 @@ static void *virgl_worker_thread_main(void *arg) {
     }
 #else
     bool virgl_ok = false;
+    bool venus_ok = false;
 #endif
 
     pthread_mutex_lock(&w->mu);
     w->virgl_initialized = virgl_ok;
+    w->venus_initialized = venus_ok;
     w->init_done = true;
     pthread_cond_broadcast(&w->drain_cv);
 
@@ -1905,10 +2232,14 @@ HengeVirglWorker *henge_virgl_worker_create(const HengeVirglWorkerConfig *cfg) {
 
     w->gpu = cfg->gpu;
     w->enable_virgl = cfg->enable_virgl;
+    w->enable_venus = cfg->enable_venus;
+    w->defer_fences_for_test = cfg->defer_fences_for_test;
     w->vram_mib = (cfg->vram_mib >= 64U && cfg->vram_mib <= 2048U) ? cfg->vram_mib : 512U;
     w->callback_opaque = cfg->callback_opaque;
     w->on_complete = cfg->on_complete;
     w->on_display_event = cfg->on_display_event;
+    w->on_hostmem_map = cfg->on_hostmem_map;
+    w->on_hostmem_unmap = cfg->on_hostmem_unmap;
     for (uint32_t s = 0U; s < HENGE_VIRTIO_GPU_MAX_SCANOUTS; s++) {
         w->swapchains[s] = henge_gpu_swapchain_create();
     }
@@ -1981,8 +2312,34 @@ bool henge_virgl_worker_is_virgl_active(const HengeVirglWorker *worker) {
     return worker != NULL && worker->virgl_initialized;
 }
 
+bool henge_virgl_worker_is_venus_active(const HengeVirglWorker *worker) {
+    return worker != NULL && worker->venus_initialized;
+}
+
+bool henge_virgl_worker_supports_blobs(const HengeVirglWorker *worker) {
+    return worker != NULL && worker->virgl_initialized && (HENGE_WORKER_HAS_VIRGL_BLOBS != 0);
+}
+
 uint32_t henge_virgl_worker_num_capsets(const HengeVirglWorker *worker) {
-    return (worker != NULL && worker->virgl_initialized) ? 2U : 0U;
+    if (worker == NULL || !worker->virgl_initialized) {
+        return 0U;
+    }
+    uint32_t n = 0U;
+    if (worker->enable_virgl) {
+        n += 2U;
+    }
+    if (worker->venus_initialized) {
+        n += 1U;
+    }
+    return n;
+}
+
+void henge_virgl_worker_signal_fence(HengeVirglWorker *worker,
+                                     bool per_context,
+                                     uint32_t ctx_id,
+                                     uint8_t ring_idx,
+                                     uint64_t fence_id) {
+    retire_fences(worker, per_context, ctx_id, ring_idx, fence_id);
 }
 
 int henge_virgl_worker_enqueue(HengeVirglWorker *worker, const HengeVirglCommand *cmd) {

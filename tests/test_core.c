@@ -1509,6 +1509,179 @@ static void test_phase030c_swapchain_jetsam_cache_telemetry(void) {
     HENGE_CHECK(tsnap.fps_tenths >= 550U && tsnap.fps_tenths <= 650U);
 }
 
+static void test_phase8_milestone81_blobs_hostmem_fences(void) {
+    /* 1. Zero-VA-Reservation Sparse Hostmem Table: sorted insert, binary search, overlap rejection, unmap. */
+    HengeHostMemTable hm;
+    HENGE_CHECK(henge_hostmem_init(&hm) == 0);
+    const uint64_t shm_base = 0x8000000000ULL;
+    const uint64_t shm_size = 2ULL << 30;
+    henge_hostmem_set_window(&hm, shm_base, shm_size);
+
+    uint8_t buf_a[8192];
+    uint8_t buf_b[16384];
+    uint8_t buf_c[4096];
+    memset(buf_a, 0xAA, sizeof(buf_a));
+    memset(buf_b, 0xBB, sizeof(buf_b));
+    memset(buf_c, 0xCC, sizeof(buf_c));
+
+    /* Insert out of GPA order to verify sorted binary-search invariant. */
+    HENGE_CHECK(henge_hostmem_map(&hm, 20U, 0x20000ULL, sizeof(buf_b), buf_b, 0U) == 0);
+    HENGE_CHECK(henge_hostmem_map(&hm, 10U, 0x04000ULL, sizeof(buf_a), buf_a, HENGE_HOSTMEM_F_READONLY) == 0);
+    HENGE_CHECK(henge_hostmem_map(&hm, 30U, 0x10000ULL, sizeof(buf_c), buf_c, 0U) == 0);
+    HENGE_CHECK(henge_hostmem_slot_count(&hm) == 3U);
+
+    /* Reject unaligned offset, overlapping interval, duplicate res_id, and out-of-window range. */
+    HENGE_CHECK(henge_hostmem_map(&hm, 40U, 0x01001ULL, 4096U, buf_c, 0U) == -1);
+    HENGE_CHECK(henge_hostmem_map(&hm, 41U, 0x05000ULL, 4096U, buf_c, 0U) == -1);
+    HENGE_CHECK(henge_hostmem_map(&hm, 10U, 0x40000ULL, 4096U, buf_c, 0U) == -1);
+    HENGE_CHECK(henge_hostmem_map(&hm, 42U, shm_size, 4096U, buf_c, 0U) == -1);
+
+    uint8_t *hp = NULL;
+    uint32_t fl = 0U;
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, shm_base + 0x04000ULL + 128U, 64U, &hp, &fl) == 1);
+    HENGE_CHECK(hp == buf_a + 128U && fl == HENGE_HOSTMEM_F_READONLY);
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, shm_base + 0x10000ULL, sizeof(buf_c), &hp, &fl) == 1);
+    HENGE_CHECK(hp == buf_c && fl == 0U);
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, shm_base + 0x20000ULL + 16380U, 4U, &hp, &fl) == 1);
+    HENGE_CHECK(hp == buf_b + 16380U);
+    /* Crossing past slot end or querying an unmapped gap must miss cleanly. */
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, shm_base + 0x20000ULL + 16380U, 8U, &hp, &fl) == 0);
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, shm_base + 0x08000ULL, 4U, &hp, &fl) == 0);
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, 0x40000000ULL, 4U, &hp, &fl) == 0);
+
+    /* Unmap middle slot and confirm remaining lookups stay valid. */
+    HENGE_CHECK(henge_hostmem_unmap(&hm, 30U) == 0);
+    HENGE_CHECK(henge_hostmem_slot_count(&hm) == 2U);
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, shm_base + 0x10000ULL, 4U, &hp, &fl) == 0);
+    HENGE_CHECK(henge_hostmem_lookup_inline(&hm, shm_base + 0x20000ULL, 4U, &hp, &fl) == 1);
+    henge_hostmem_clear(&hm);
+    HENGE_CHECK(henge_hostmem_slot_count(&hm) == 0U);
+    henge_hostmem_destroy(&hm);
+
+    /* 2. VirtIO-GPU 1.2+ Hybrid config, context_init, blob VRAM governance, UUID & SET_SCANOUT_BLOB. */
+    HengeVirtioGpuConfig hcfg;
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_HYBRID_3D, 64U, &hcfg) == 0);
+    HENGE_CHECK(hcfg.num_capsets == 3U);
+    HENGE_CHECK((hcfg.capset_mask & (1U << HENGE_VIRTIO_GPU_CAPSET_VENUS)) != 0U);
+    HENGE_CHECK(henge_virtio_gpu_supports_virgl(&hcfg));
+
+    HengeVirtioGpuDevice *gpu = henge_virtio_gpu_create(&hcfg);
+    HENGE_CHECK(gpu != NULL);
+    uint64_t feats = henge_virtio_gpu_feature_bits(gpu);
+    HENGE_CHECK((feats & HENGE_VIRTIO_GPU_F_RESOURCE_UUID) != 0ULL);
+    HENGE_CHECK((feats & HENGE_VIRTIO_GPU_F_RESOURCE_BLOB) != 0ULL);
+    HENGE_CHECK((feats & HENGE_VIRTIO_GPU_F_CONTEXT_INIT) != 0ULL);
+
+    /* Create VirGL2 ctx=1 and Venus ctx=2 concurrently; reject unsupported capset=9. */
+    HENGE_CHECK(henge_virtio_gpu_ctx_create(gpu, 1U, HENGE_VIRTIO_GPU_CAPSET_VIRGL2) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_ctx_create(gpu, 2U, HENGE_VIRTIO_GPU_CAPSET_VENUS) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_ctx_create(gpu, 3U, 9U) == HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
+    HENGE_CHECK(henge_virtio_gpu_context_capset(gpu, 1U) == HENGE_VIRTIO_GPU_CAPSET_VIRGL2);
+    HENGE_CHECK(henge_virtio_gpu_context_capset(gpu, 2U) == HENGE_VIRTIO_GPU_CAPSET_VENUS);
+
+    /* GUEST blob (ctx=2) charges 0 VRAM; HOST3D blob charges VRAM and enforces 64 MiB cap. */
+    HENGE_CHECK(henge_virtio_gpu_create_blob(
+        gpu, 2U, 100U, HENGE_VIRTIO_GPU_BLOB_MEM_GUEST, HENGE_VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+        1ULL, 16ULL << 20) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_vram_used_bytes(gpu) == 0ULL);
+
+    HENGE_CHECK(henge_virtio_gpu_create_blob(
+        gpu, 2U, 101U, HENGE_VIRTIO_GPU_BLOB_MEM_HOST3D,
+        HENGE_VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE | HENGE_VIRTIO_GPU_BLOB_FLAG_USE_SHAREABLE,
+        2ULL, 40ULL << 20) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_vram_used_bytes(gpu) == (40ULL << 20));
+    /* Second 40 MiB HOST3D blob exceeds 64 MiB VRAM cap -> OUT_OF_MEMORY. */
+    HENGE_CHECK(henge_virtio_gpu_create_blob(
+        gpu, 2U, 102U, HENGE_VIRTIO_GPU_BLOB_MEM_HOST3D, HENGE_VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE,
+        3ULL, 40ULL << 20) == HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+
+    /* Persistent UUID assignment (idempotent RFC 4122 v4). */
+    uint8_t u1[16], u2[16];
+    HENGE_CHECK(henge_virtio_gpu_assign_uuid(gpu, 101U, u1) == HENGE_VIRTIO_GPU_RESP_OK_RESOURCE_UUID);
+    HENGE_CHECK(henge_virtio_gpu_assign_uuid(gpu, 101U, u2) == HENGE_VIRTIO_GPU_RESP_OK_RESOURCE_UUID);
+    HENGE_CHECK(memcmp(u1, u2, 16U) == 0 && (u1[6] & 0xF0U) == 0x40U && (u1[8] & 0xC0U) == 0x80U);
+
+    /* MAP_BLOB / UNMAP_BLOB cache info & SET_SCANOUT_BLOB bounds check. */
+    uint32_t map_info = 0U;
+    HENGE_CHECK(henge_virtio_gpu_map_blob(gpu, 101U, 0x10000ULL, &map_info) == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO);
+    HENGE_CHECK(map_info == HENGE_VIRTIO_GPU_MAP_CACHE_CACHED);
+    uint64_t mo = 0ULL, ms = 0ULL;
+    HENGE_CHECK(henge_virtio_gpu_resource_is_mapped(gpu, 101U, &mo, &ms) && mo == 0x10000ULL && ms == (40ULL << 20));
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
+        gpu, 0U, 101U, 0U, 0U, 1920U, 1080U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 1920U * 4U, 0U) ==
+        HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    /* Oversized offset0 exceeding 40 MiB blob must fail cleanly. */
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
+        gpu, 0U, 101U, 0U, 0U, 1920U, 1080U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 1920U * 4U, 39U << 20) ==
+        HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
+    HENGE_CHECK(henge_virtio_gpu_unmap_blob(gpu, 101U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(!henge_virtio_gpu_resource_is_mapped(gpu, 101U, NULL, NULL));
+
+    /* 3. Per-(ctx_id, ring_idx) timeline fence isolation in HengeVirglWorker. */
+    VirglWorkerTestSink sink;
+    memset(&sink, 0, sizeof(sink));
+    pthread_mutex_init(&sink.mu, NULL);
+    sink.caller_tid = pthread_self();
+    HengeVirglWorkerConfig wcfg;
+    memset(&wcfg, 0, sizeof(wcfg));
+    wcfg.gpu = gpu;
+    wcfg.enable_virgl = false;
+    wcfg.enable_venus = false;
+    wcfg.defer_fences_for_test = true;
+    wcfg.vram_mib = 64U;
+    wcfg.callback_opaque = &sink;
+    wcfg.on_complete = test_virgl_on_complete;
+    HengeVirglWorker *worker = henge_virgl_worker_create(&wcfg);
+    HENGE_CHECK(worker != NULL);
+
+    /* Enqueue 3 fenced SUBMIT_3D commands on (ctx=2, ring=0), (ctx=2, ring=1), and global ctx=1. */
+    uint32_t dummy_cmd[2] = { 4U, 0U };
+    HengeVirglCommand fcmd;
+    memset(&fcmd, 0, sizeof(fcmd));
+    fcmd.cmd_type = HENGE_VIRTIO_GPU_CMD_SUBMIT_3D;
+    fcmd.generation = 1ULL;
+    fcmd.payload = (const uint8_t *)dummy_cmd;
+    fcmd.payload_len = sizeof(dummy_cmd);
+
+    fcmd.ctx_id = 2U; fcmd.ring_idx = 0U; fcmd.fence_id = 10ULL;
+    fcmd.flags = HENGE_VIRTIO_GPU_FLAG_FENCE | HENGE_VIRTIO_GPU_FLAG_INFO_RING_IDX;
+    HENGE_CHECK(henge_virgl_worker_enqueue(worker, &fcmd) == 0);
+
+    fcmd.ctx_id = 2U; fcmd.ring_idx = 1U; fcmd.fence_id = 5ULL;
+    fcmd.flags = HENGE_VIRTIO_GPU_FLAG_FENCE | HENGE_VIRTIO_GPU_FLAG_INFO_RING_IDX;
+    HENGE_CHECK(henge_virgl_worker_enqueue(worker, &fcmd) == 0);
+
+    fcmd.ctx_id = 1U; fcmd.ring_idx = 0U; fcmd.fence_id = 7ULL;
+    fcmd.flags = HENGE_VIRTIO_GPU_FLAG_FENCE;
+    HENGE_CHECK(henge_virgl_worker_enqueue(worker, &fcmd) == 0);
+
+    HENGE_CHECK(henge_virgl_worker_drain(worker, 2000U) == 0);
+    HengeVirglWorkerStats wst;
+    henge_virgl_worker_get_stats(worker, &wst);
+    HENGE_CHECK(wst.pending_fence_count == 3U && sink.completed_count == 0U);
+
+    /* Signaling (ctx=2, ring=1, fence=5) must retire ONLY that ring's fence, leaving ring=0 and global pending. */
+    henge_virgl_worker_signal_fence(worker, true, 2U, 1U, 5ULL);
+    henge_virgl_worker_get_stats(worker, &wst);
+    HENGE_CHECK(wst.pending_fence_count == 2U && sink.completed_count == 1U &&
+                sink.last_fence_id == 5ULL &&
+                sink.last_rflags == (HENGE_VIRTIO_GPU_FLAG_FENCE | HENGE_VIRTIO_GPU_FLAG_INFO_RING_IDX));
+
+    /* Signaling global fence=7 must retire ONLY global ctx=1 fence=7, leaving (ctx=2, ring=0) pending. */
+    henge_virgl_worker_signal_fence(worker, false, 0U, 0U, 7ULL);
+    henge_virgl_worker_get_stats(worker, &wst);
+    HENGE_CHECK(wst.pending_fence_count == 1U && sink.completed_count == 2U && sink.last_fence_id == 7ULL);
+
+    /* Signaling (ctx=2, ring=0, fence=10) drains the final timeline fence. */
+    henge_virgl_worker_signal_fence(worker, true, 2U, 0U, 10ULL);
+    henge_virgl_worker_get_stats(worker, &wst);
+    HENGE_CHECK(wst.pending_fence_count == 0U && sink.completed_count == 3U && sink.last_fence_id == 10ULL);
+
+    henge_virgl_worker_destroy(worker);
+    henge_virtio_gpu_destroy(gpu);
+    pthread_mutex_destroy(&sink.mu);
+}
+
 int main(void) {
     test_unix_socket_path_bounds();
     test_mmu_granule_decoding();
@@ -1519,6 +1692,7 @@ int main(void) {
     test_virtio_gpu_backends();
     test_virgl_async_worker();
     test_phase030c_swapchain_jetsam_cache_telemetry();
+    test_phase8_milestone81_blobs_hostmem_fences();
     test_console_log_capture();
     test_qcow2_and_storage_tools();
     test_cidata_fat16_generator();

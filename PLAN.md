@@ -367,20 +367,20 @@ Empirical probing on Apple A18 Pro (`fecd18f`) confirmed ANGLE Metal (`ANGLE 2.1
 #### Milestone 8.1 (Phase 4A) — VirtIO-GPU 1.2+ Protocol & Software MMU Zero-Copy Hostmem BAR
 *Target: Core bus, MMU, and protocol foundation with zero regression to `v0.3.1` VirGL 3D.*
 
-- [ ] **PCIe BAR 4 Shared Memory Aperture (`scripts/apply_upstream_patches.py` → `devices/virtio.{h,c}`, `devices/winvirt.c`):**
-  - Add `hv_virtio_add_shm_region(HvVirtio *v, uint8_t shmid, int bar, uint64_t size)` attaching a 64-bit prefetchable BAR 4/5 (`2 GiB` standard / `4–8 GiB` entitled) in GPEX's 512 GiB High MMIO window (`0x80_0000_0000+`).
-  - Chain a 24-byte `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (`cfg_type = 8`, `bar = 4`, `id = 1` `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) into PCIe config capability space and publish the programmed BAR GPA range to `HvMachine` via `on_config_write`.
-- [ ] **Zero-VA-Reservation Sparse Blob Table (`scripts/apply_upstream_patches.py` → `core/machine.h`, `core/mmu.c`):**
-  - Add up to `4,096` sorted `HvHostMemSlot` entries (`gpa_start`, `gpa_end`, `host_ptr`, `res_id`, `flags`) guarded by a writer lock + atomic seqlock (`blob_seq`) — avoiding contiguous 4 GiB host VA reservations that would exhaust SideStore Free's `~7.38 GiB` VA ceiling.
-  - Extend `tlb_fill()` in `core/mmu.c` to resolve `[vgpu_shm_base, vgpu_shm_end)` hits into zero-exit software-TLB addends (`e->exec_tag = HV_TLB_INVALID`, no `code_pages`/`page_gen` overhead) for direct Apple Silicon UMA access.
-  - Implement the **3-step cross-vCPU TLB shootdown** on `RESOURCE_UNMAP_BLOB` / `RESOURCE_UNREF`: unpublish slot + bump `blob_seq` → `hv_machine_kick_all()` + wait for all vCPUs to flush TLB and verify even `walk_seq` parity → only then call `virgl_renderer_resource_unmap()`.
-- [ ] **VirtIO-GPU 1.2+ State Machine & Per-Context Timeline Fences (`host/henge_virtio_gpu.{h,c}`, `host/henge_virgl_worker.{h,c}`):**
+- [x] **PCIe BAR 2 Shared Memory Aperture (`scripts/apply_upstream_patches.py` → `devices/virtio.{h,c}`, `devices/winvirt.c`):**
+  - Add `hv_virtio_add_shm_region(HvVirtio *v, uint8_t shmid, int bar, uint64_t size)` attaching a 64-bit prefetchable BAR 2/3 (`2 GiB` aperture; BAR 4/5 is reserved by upstream `HvVirtio` MMIO caps) in GPEX's 512 GiB High MMIO window (`0x80_0000_0000+`).
+  - Chain a 24-byte `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (`cfg_type = 8`, `bar = 2`, `id = 1` `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) at config offset `0x84` and publish the programmed BAR GPA range to `HvMachine` via `on_config_write`.
+- [x] **Zero-VA-Reservation Sparse Blob Table (`scripts/apply_upstream_patches.py` → `core/machine.{h,c}`, `core/mmu.c`, `core/memop.c`):**
+  - Add up to `4,096` sorted `HengeHostMemSlot` entries (`gpa_start`, `gpa_end`, `host_ptr`, `res_id`, `flags`) guarded by a writer lock + atomic seqlock (`blob_seq`) — avoiding contiguous 4 GiB host VA reservations that would exhaust SideStore Free's `~7.38 GiB` VA ceiling.
+  - Extend `tlb_fill()` in `core/mmu.c` to resolve `[shm_base, shm_base + shm_size)` hits into zero-exit software-TLB addends (`e->exec_tag = HV_TLB_INVALID`, no `code_pages`/`page_gen` overhead) for direct Apple Silicon UMA access.
+  - Implement the **3-step cross-vCPU TLB shootdown** (`hv_machine_hostmem_shootdown()`) on `RESOURCE_UNMAP_BLOB` / `RESOURCE_UNREF`: unpublish slot + bump `blob_seq` → `hv_cpu_post(HV_REQ_TLB_ALL)` + `hv_machine_kick_all()` + `hv_cpu_sync()` + verify even `walk_seq` parity → only then call `virgl_renderer_resource_unmap()`.
+- [x] **VirtIO-GPU 1.2+ State Machine & Per-Context Timeline Fences (`host/henge_virtio_gpu.{h,c}`, `host/henge_virgl_worker.{h,c}`):**
   - Add `HENGE_VIRTIO_GPU_CAPSET_VENUS = 4`, opcodes `0x010B` (`ASSIGN_UUID`), `0x010C` (`CREATE_BLOB`), `0x010D` (`SET_SCANOUT_BLOB`), `0x0208` (`MAP_BLOB`), `0x0209` (`UNMAP_BLOB`), and responses `0x1105` (`RESP_OK_RESOURCE_UUID`), `0x1106` (`RESP_OK_MAP_INFO`).
-  - Wire `CTX_CREATE` `context_init` (`virgl_renderer_context_create_with_flags`), per-context `capset_id` tracking, and `VIRTIO_GPU_F_BLOB_ALIGNMENT` (`16384`) advertisement.
-  - Upgrade `w->virgl_cbs.version` to `3+` (`write_context_fence`) and replace the single global `fence_head` with per-`(ctx_id, ring_idx)` timeline fence queues.
-- [ ] **Unit Tests (`tests/test_core.c`):**
-  - Cover Sparse Blob Table lookup/binary-search/unmap invariants, `CTX_CREATE` `context_init` parsing, per-`(ctx_id, ring_idx)` fence ordering, `HOST3D` blob VRAM OOM rejection, and `SET_SCANOUT_BLOB` bounds checks under both `HV_TLB_PAGE_BITS=12` and `14`.
-- **Phase 4A Exit Gate:** Linux CI (`test_core` 4 KiB + 16 KiB) green; guest kernel `dmesg` confirms `+virgl +edid +resource_blob +context_init` and PCIe BAR 4 mapped at `0x80_0000_0000+` with existing VirGL 3D desktops unaffected.
+  - Wire `CTX_CREATE` `context_init` (`virgl_renderer_context_create_with_flags`) and per-context `capset_id` tracking.
+  - Upgrade `w->virgl_cbs.version` to `3+` (`write_context_fence` when unstable APIs enabled) and replace the single global `fence_head` with per-`(ctx_id, ring_idx)` timeline fence queues.
+- [x] **Unit Tests (`tests/test_core.c`):**
+  - Cover Sparse Blob Table lookup/binary-search/overlap/unmap invariants, `CTX_CREATE` `context_init` parsing, per-`(ctx_id, ring_idx)` fence ordering, `HOST3D` blob VRAM OOM rejection, `ASSIGN_UUID`, and `SET_SCANOUT_BLOB` bounds checks under both `HV_TLB_PAGE_BITS=12` and `14`.
+- **Phase 4A Exit Gate:** Linux CI (`test_core` 4 KiB + 16 KiB) green; guest kernel `dmesg` confirms `+virgl +edid +resource_blob +context_init` and PCIe BAR 2 mapped at `0x80_0000_0000+` with existing VirGL 3D desktops unaffected.
 
 #### Milestone 8.2 (Phase 4B — `v0.4.0` Release Target) — In-Process Venus + MoltenVK `1.4.x` (iOS 18.0–27+)
 *Target: Shipping hardware-accelerated Vulkan 1.3/1.4 & Vulkan Compute across all iOS 18.0–27+ devices.*

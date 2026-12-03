@@ -153,14 +153,14 @@ Because HengeLinux supports **iOS 18.0–27+**, a tiered dual-backend design loa
 
 ## 4. Core Engine Blueprint: Software MMU Hostmem BAR, VirtIO-GPU 1.2+ & Zero-Copy Scanout
 
-### 4.1 64-Bit PCIe BAR 4 Shared Memory Aperture (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`)
+### 4.1 64-Bit PCIe BAR 2 Shared Memory Aperture (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`)
 
-Upstream `ammaarreshi/WindowsiOS` (`devices/pcie.c`) already reserves a **512 GiB 64-bit High MMIO BAR Window** starting at GPA `0x80_0000_0000` and provides `hv_pci_add_bar_flags(d, bar, size, is64, prefetch)`. Extending `devices/virtio.{h,c}` and `devices/winvirt.c` via `scripts/apply_upstream_patches.py`:
+Upstream `ammaarreshi/WindowsiOS` (`devices/pcie.c`) already reserves a **512 GiB 64-bit High MMIO BAR Window** starting at GPA `0x80_0000_0000` and provides `hv_pci_add_bar_flags(d, bar, size, is64, prefetch)`. Because upstream `devices/virtio.c` allocates BAR 4/5 (`16 KiB`) for modern VirtIO MMIO capabilities (`0x40..0x83`), extending `devices/virtio.{h,c}` and `devices/winvirt.c` via `scripts/apply_upstream_patches.py` attaches the SHM aperture on free **BAR 2/3**:
 
-1. Add `hv_virtio_add_shm_region(HvVirtio *v, uint8_t shmid, int bar, uint64_t size)` calling `hv_pci_add_bar_flags(&v->pci, 4, size, /*is64=*/1, /*prefetch=*/1)`.
+1. Add `hv_virtio_add_shm_region(HvVirtio *v, uint8_t shmid, int bar, uint64_t size)` calling `hv_pci_add_bar_flags(&v->pci, 2, size, /*is64=*/1, /*prefetch=*/1)`.
    - Size the guest physical aperture to **`2 GiB`** on standard 8 GB devices or **`4–8 GiB`** on entitled 12–16 GB devices (zero host RAM cost for unmapped GPAs).
-2. Chain a 24-byte `struct virtio_pci_cap64` into PCIe config capability space (`0x34`) with `cap_vndr = 0x09`, `cap_len = 24`, `cfg_type = 8` (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`), `bar = 4`, `id = 1` (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`), `offset = 0`, `length = bar_size`.
-3. Hook `v->pci.on_config_write` to capture EDK2/Linux's assigned 64-bit `hv_pci_bar_addr(&v->pci, 4)` once `PCI_COMMAND_MEMORY` is set and publish `[vgpu_shm_base, vgpu_shm_end)` to `HvMachine`.
+2. Chain a 24-byte `struct virtio_pci_cap64` at config offset `0x84` into PCIe capability space (`0x34`) with `cap_vndr = 0x09`, `cap_len = 24`, `cfg_type = 8` (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`), `bar = 2`, `id = 1` (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`), `offset = 0`, `length = bar_size`.
+3. Hook `v->pci.on_config_write` to capture EDK2/Linux's assigned 64-bit `hv_pci_bar_addr(&v->pci, 2)` once `PCI_COMMAND_MEMORY` is set and publish `[vgpu_shm_base, vgpu_shm_end)` to `HvMachine`.
 
 ### 4.2 Zero-VA-Reservation Sparse Blob Table in `core/mmu.c`
 

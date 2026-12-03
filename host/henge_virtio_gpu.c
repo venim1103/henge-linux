@@ -29,12 +29,16 @@
 typedef struct {
     bool     active;
     uint32_t ctx_id;
+    uint32_t capset_id;
     uint32_t attached_resources;
 } HengeGpuContextSlot;
 
 typedef struct {
     bool                  active;
     bool                  is_3d;
+    bool                  is_blob;
+    bool                  is_mapped;
+    bool                  has_uuid;
     bool                  has_backing;
     bool                  dirty_valid;
     uint32_t              resource_id;
@@ -43,6 +47,12 @@ typedef struct {
     uint32_t              height;
     uint32_t              stride;
     uint32_t              format;
+    uint32_t              blob_mem;
+    uint32_t              blob_flags;
+    uint64_t              blob_id;
+    uint64_t              blob_size;
+    uint64_t              map_offset;
+    uint8_t               uuid[16];
     uint32_t              dirty_x0;
     uint32_t              dirty_y0;
     uint32_t              dirty_x1;
@@ -178,13 +188,19 @@ struct HengeVirtioGpuDevice {
     HengeGpuResourceSlot resources[HENGE_VIRTIO_GPU_MAX_RESOURCES];
 };
 
+static bool gpu_mode_is_3d(HengeGpuBackendMode mode) {
+    return mode == HENGE_GPU_BACKEND_VIRGL_3D ||
+           mode == HENGE_GPU_BACKEND_VENUS_VK ||
+           mode == HENGE_GPU_BACKEND_HYBRID_3D;
+}
+
 int henge_virtio_gpu_init_config(HengeGpuBackendMode mode,
                                  uint32_t vram_mib,
                                  HengeVirtioGpuConfig *out_cfg) {
     if (out_cfg == NULL) {
         return -1;
     }
-    if (mode != HENGE_GPU_BACKEND_GOP_2D && mode != HENGE_GPU_BACKEND_VIRGL_3D) {
+    if (mode != HENGE_GPU_BACKEND_GOP_2D && !gpu_mode_is_3d(mode)) {
         return -1;
     }
     if (vram_mib < 64U || vram_mib > 2048U) {
@@ -202,6 +218,20 @@ int henge_virtio_gpu_init_config(HengeGpuBackendMode mode,
         out_cfg->capset_mask = (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL) |
                                (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL2);
         out_cfg->angle_metal_enabled = true;
+    } else if (mode == HENGE_GPU_BACKEND_VENUS_VK) {
+        out_cfg->pci_vendor_id = HENGE_VIRTIO_PCI_VENDOR_ID;
+        out_cfg->pci_device_id = HENGE_VIRTIO_GPU_DEVICE_ID;
+        out_cfg->num_capsets = 1U;
+        out_cfg->capset_mask = (1U << HENGE_VIRTIO_GPU_CAPSET_VENUS);
+        out_cfg->angle_metal_enabled = false;
+    } else if (mode == HENGE_GPU_BACKEND_HYBRID_3D) {
+        out_cfg->pci_vendor_id = HENGE_VIRTIO_PCI_VENDOR_ID;
+        out_cfg->pci_device_id = HENGE_VIRTIO_GPU_DEVICE_ID;
+        out_cfg->num_capsets = 3U;
+        out_cfg->capset_mask = (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL) |
+                               (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL2) |
+                               (1U << HENGE_VIRTIO_GPU_CAPSET_VENUS);
+        out_cfg->angle_metal_enabled = true;
     } else {
         /* 2D UEFI GOP uses simpledrm/efifb platform framebuffer rather than VirtIO PCI. */
         out_cfg->pci_vendor_id = 0U;
@@ -215,7 +245,8 @@ int henge_virtio_gpu_init_config(HengeGpuBackendMode mode,
 }
 
 bool henge_virtio_gpu_supports_virgl(const HengeVirtioGpuConfig *cfg) {
-    if (cfg == NULL || cfg->mode != HENGE_GPU_BACKEND_VIRGL_3D) {
+    if (cfg == NULL ||
+        (cfg->mode != HENGE_GPU_BACKEND_VIRGL_3D && cfg->mode != HENGE_GPU_BACKEND_HYBRID_3D)) {
         return false;
     }
     uint32_t required = (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL) |
@@ -266,7 +297,7 @@ HengeVirtioGpuDevice *henge_virtio_gpu_create(const HengeVirtioGpuConfig *cfg) {
     if (cfg == NULL) {
         return NULL;
     }
-    if (cfg->mode != HENGE_GPU_BACKEND_GOP_2D && cfg->mode != HENGE_GPU_BACKEND_VIRGL_3D) {
+    if (cfg->mode != HENGE_GPU_BACKEND_GOP_2D && !gpu_mode_is_3d(cfg->mode)) {
         return NULL;
     }
 
@@ -290,6 +321,14 @@ HengeVirtioGpuDevice *henge_virtio_gpu_create(const HengeVirtioGpuConfig *cfg) {
         dev->feature_bits = HENGE_VIRTIO_GPU_F_VIRGL |
                             HENGE_VIRTIO_GPU_F_EDID;
         dev->virgl_backend_ready = cfg->angle_metal_enabled;
+    } else if (cfg->mode == HENGE_GPU_BACKEND_VENUS_VK ||
+               cfg->mode == HENGE_GPU_BACKEND_HYBRID_3D) {
+        dev->feature_bits = HENGE_VIRTIO_GPU_F_VIRGL |
+                            HENGE_VIRTIO_GPU_F_EDID |
+                            HENGE_VIRTIO_GPU_F_RESOURCE_UUID |
+                            HENGE_VIRTIO_GPU_F_RESOURCE_BLOB |
+                            HENGE_VIRTIO_GPU_F_CONTEXT_INIT;
+        dev->virgl_backend_ready = true;
     } else {
         dev->feature_bits = HENGE_VIRTIO_GPU_F_EDID;
         dev->virgl_backend_ready = false;
@@ -1010,7 +1049,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
 
         case HENGE_VIRTIO_GPU_CMD_GET_CAPSET_INFO:
         case HENGE_VIRTIO_GPU_CMD_GET_CAPSET:
-            if (dev->cfg.mode != HENGE_GPU_BACKEND_VIRGL_3D) {
+            if (!gpu_mode_is_3d(dev->cfg.mode)) {
                 resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
             } else {
                 resp = (cmd_type == HENGE_VIRTIO_GPU_CMD_GET_CAPSET_INFO)
@@ -1028,7 +1067,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
             break;
 
         case HENGE_VIRTIO_GPU_CMD_CTX_CREATE: {
-            if (dev->cfg.mode != HENGE_GPU_BACKEND_VIRGL_3D || ctx_id == 0U) {
+            if (!gpu_mode_is_3d(dev->cfg.mode) || ctx_id == 0U) {
                 resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT;
                 break;
             }
@@ -1049,6 +1088,9 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
             }
             free_slot->active = true;
             free_slot->ctx_id = ctx_id;
+            free_slot->capset_id = (dev->cfg.mode == HENGE_GPU_BACKEND_VENUS_VK)
+                ? HENGE_VIRTIO_GPU_CAPSET_VENUS
+                : HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
             free_slot->attached_resources = 0U;
             break;
         }
@@ -1073,7 +1115,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
         case HENGE_VIRTIO_GPU_CMD_RESOURCE_CREATE_2D:
         case HENGE_VIRTIO_GPU_CMD_RESOURCE_CREATE_3D: {
             bool is_3d = (cmd_type == HENGE_VIRTIO_GPU_CMD_RESOURCE_CREATE_3D);
-            if (is_3d && dev->cfg.mode != HENGE_GPU_BACKEND_VIRGL_3D) {
+            if (is_3d && !gpu_mode_is_3d(dev->cfg.mode)) {
                 resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
                 break;
             }
@@ -1278,7 +1320,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
         }
 
         case HENGE_VIRTIO_GPU_CMD_SUBMIT_3D: {
-            if (dev->cfg.mode != HENGE_GPU_BACKEND_VIRGL_3D ||
+            if (!gpu_mode_is_3d(dev->cfg.mode) ||
                 find_context_locked(dev, ctx_id, NULL) == NULL) {
                 resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT;
                 break;
@@ -1475,4 +1517,478 @@ int henge_vm_snapshot_read(const char *path,
     out_info->payload_bytes = rec.payload_bytes;
     out_info->payload_fnv1a64 = rec.payload_fnv1a64;
     return 0;
+}
+
+/* ===================== VirtIO-GPU 1.2+ Context Init, UUID & Blob APIs ===================== */
+
+HengeVirtioGpuRespType henge_virtio_gpu_ctx_create(HengeVirtioGpuDevice *dev,
+                                                   uint32_t ctx_id,
+                                                   uint32_t context_init) {
+    if (dev == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    uint32_t capset_id = context_init & 0xFFU;
+    pthread_mutex_lock(&dev->lock);
+    dev->cmd_count++;
+    if (!gpu_mode_is_3d(dev->cfg.mode) || ctx_id == 0U) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT;
+    }
+    if (capset_id != 0U) {
+        if (capset_id >= 32U || (dev->cfg.capset_mask & (1U << capset_id)) == 0U) {
+            pthread_mutex_unlock(&dev->lock);
+            return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+        }
+    } else {
+        capset_id = (dev->cfg.mode == HENGE_GPU_BACKEND_VENUS_VK)
+            ? HENGE_VIRTIO_GPU_CAPSET_VENUS
+            : HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
+    }
+    if (find_context_locked(dev, ctx_id, NULL) != NULL) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT;
+    }
+    HengeGpuContextSlot *free_slot = NULL;
+    for (size_t i = 0; i < HENGE_VIRTIO_GPU_MAX_CONTEXTS; i++) {
+        if (!dev->contexts[i].active) {
+            free_slot = &dev->contexts[i];
+            break;
+        }
+    }
+    if (free_slot == NULL) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+    }
+    free_slot->active = true;
+    free_slot->ctx_id = ctx_id;
+    free_slot->capset_id = capset_id;
+    free_slot->attached_resources = 0U;
+    pthread_mutex_unlock(&dev->lock);
+    return HENGE_VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+uint32_t henge_virtio_gpu_context_capset(const HengeVirtioGpuDevice *dev, uint32_t ctx_id) {
+    if (dev == NULL || ctx_id == 0U) {
+        return 0U;
+    }
+    HengeVirtioGpuDevice *mut = (HengeVirtioGpuDevice *)dev;
+    pthread_mutex_lock(&mut->lock);
+    HengeGpuContextSlot *ctx = find_context_locked(mut, ctx_id, NULL);
+    uint32_t cap = (ctx != NULL) ? ctx->capset_id : 0U;
+    pthread_mutex_unlock(&mut->lock);
+    return cap;
+}
+
+HengeVirtioGpuRespType henge_virtio_gpu_create_blob(HengeVirtioGpuDevice *dev,
+                                                    uint32_t ctx_id,
+                                                    uint32_t resource_id,
+                                                    uint32_t blob_mem,
+                                                    uint32_t blob_flags,
+                                                    uint64_t blob_id,
+                                                    uint64_t size) {
+    if (dev == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    if (resource_id == 0U || size == 0ULL || size > (2ULL << 30)) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+    }
+    if (blob_mem != HENGE_VIRTIO_GPU_BLOB_MEM_GUEST &&
+        blob_mem != HENGE_VIRTIO_GPU_BLOB_MEM_HOST3D &&
+        blob_mem != HENGE_VIRTIO_GPU_BLOB_MEM_HOST3D_GUEST) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+    }
+
+    pthread_mutex_lock(&dev->lock);
+    dev->cmd_count++;
+    if (!gpu_mode_is_3d(dev->cfg.mode)) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+    }
+    if (ctx_id != 0U && find_context_locked(dev, ctx_id, NULL) == NULL) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT;
+    }
+    if (find_resource_locked(dev, resource_id) != NULL) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
+    }
+    HengeGpuResourceSlot *free_res = NULL;
+    for (size_t i = 0; i < HENGE_VIRTIO_GPU_MAX_RESOURCES; i++) {
+        if (!dev->resources[i].active) {
+            free_res = &dev->resources[i];
+            break;
+        }
+    }
+    if (free_res == NULL) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+    }
+
+    /* HOST3D blobs allocate Metal MTLBuffer/MTLTexture backing charged to Jetsam phys_footprint. */
+    uint64_t vram_charge = (blob_mem == HENGE_VIRTIO_GPU_BLOB_MEM_GUEST) ? 0ULL : size;
+    if (vram_charge > 0ULL) {
+        uint64_t vram_cap = (uint64_t)dev->cfg.vram_mib * 1024ULL * 1024ULL;
+        uint64_t avail_mem = henge_available_memory_bytes();
+        if (!henge_gpu_check_vram_budget(vram_charge, dev->vram_used_bytes, vram_cap, avail_mem)) {
+            pthread_mutex_unlock(&dev->lock);
+            return HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+        }
+    }
+
+    memset(free_res, 0, sizeof(*free_res));
+    free_res->active = true;
+    free_res->is_3d = true;
+    free_res->is_blob = true;
+    free_res->resource_id = resource_id;
+    free_res->blob_mem = blob_mem;
+    free_res->blob_flags = blob_flags;
+    free_res->blob_id = blob_id;
+    free_res->blob_size = size;
+    free_res->vram_bytes = vram_charge;
+    dev->vram_used_bytes += vram_charge;
+    henge_gpu_telemetry_set_vram_tracked_bytes(dev->vram_used_bytes);
+    pthread_mutex_unlock(&dev->lock);
+    return HENGE_VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+HengeVirtioGpuRespType henge_virtio_gpu_assign_uuid(HengeVirtioGpuDevice *dev,
+                                                    uint32_t resource_id,
+                                                    uint8_t out_uuid[16]) {
+    if (dev == NULL || out_uuid == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+    }
+    pthread_mutex_lock(&dev->lock);
+    dev->cmd_count++;
+    HengeGpuResourceSlot *res = find_resource_locked(dev, resource_id);
+    if (res == NULL) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
+    }
+    if (!res->has_uuid) {
+        /* Deterministic RFC 4122 v4-formatted UUID derived from resource_id + blob_id. */
+        uint64_t seed0 = 0x48454E4745564B31ULL ^ ((uint64_t)resource_id * 0x9E3779B97F4A7C15ULL);
+        uint64_t seed1 = 0x56454E5553475055ULL ^ (res->blob_id * 0xBF58476D1CE4E5B9ULL) ^ (uint64_t)resource_id;
+        memcpy(res->uuid + 0, &seed0, 8U);
+        memcpy(res->uuid + 8, &seed1, 8U);
+        res->uuid[6] = (uint8_t)((res->uuid[6] & 0x0FU) | 0x40U);
+        res->uuid[8] = (uint8_t)((res->uuid[8] & 0x3FU) | 0x80U);
+        res->has_uuid = true;
+    }
+    memcpy(out_uuid, res->uuid, 16U);
+    pthread_mutex_unlock(&dev->lock);
+    return HENGE_VIRTIO_GPU_RESP_OK_RESOURCE_UUID;
+}
+
+HengeVirtioGpuRespType henge_virtio_gpu_map_blob(HengeVirtioGpuDevice *dev,
+                                                 uint32_t resource_id,
+                                                 uint64_t offset,
+                                                 uint32_t *out_map_info) {
+    if (dev == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    if ((offset & 0xFFFULL) != 0ULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+    }
+    pthread_mutex_lock(&dev->lock);
+    dev->cmd_count++;
+    HengeGpuResourceSlot *res = find_resource_locked(dev, resource_id);
+    if (res == NULL || !res->is_blob ||
+        (res->blob_flags & HENGE_VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE) == 0U) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
+    }
+    res->is_mapped = true;
+    res->map_offset = offset;
+    if (out_map_info != NULL) {
+        /* Apple Silicon Unified Memory Architecture: coherent cached host memory. */
+        *out_map_info = HENGE_VIRTIO_GPU_MAP_CACHE_CACHED;
+    }
+    pthread_mutex_unlock(&dev->lock);
+    return HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO;
+}
+
+HengeVirtioGpuRespType henge_virtio_gpu_unmap_blob(HengeVirtioGpuDevice *dev,
+                                                   uint32_t resource_id) {
+    if (dev == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    pthread_mutex_lock(&dev->lock);
+    dev->cmd_count++;
+    HengeGpuResourceSlot *res = find_resource_locked(dev, resource_id);
+    if (res == NULL || !res->is_blob || !res->is_mapped) {
+        pthread_mutex_unlock(&dev->lock);
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
+    }
+    res->is_mapped = false;
+    res->map_offset = 0ULL;
+    pthread_mutex_unlock(&dev->lock);
+    return HENGE_VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+bool henge_virtio_gpu_resource_is_mapped(const HengeVirtioGpuDevice *dev,
+                                         uint32_t resource_id,
+                                         uint64_t *out_offset,
+                                         uint64_t *out_size) {
+    if (dev == NULL || resource_id == 0U) {
+        return false;
+    }
+    HengeVirtioGpuDevice *mut = (HengeVirtioGpuDevice *)dev;
+    pthread_mutex_lock(&mut->lock);
+    HengeGpuResourceSlot *res = find_resource_locked(mut, resource_id);
+    bool mapped = (res != NULL && res->is_blob && res->is_mapped);
+    if (mapped) {
+        if (out_offset != NULL) *out_offset = res->map_offset;
+        if (out_size != NULL) *out_size = res->blob_size;
+    }
+    pthread_mutex_unlock(&mut->lock);
+    return mapped;
+}
+
+HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *dev,
+                                                         uint32_t scanout_id,
+                                                         uint32_t resource_id,
+                                                         uint32_t x,
+                                                         uint32_t y,
+                                                         uint32_t width,
+                                                         uint32_t height,
+                                                         uint32_t format,
+                                                         uint32_t stride0,
+                                                         uint32_t offset0) {
+    if (dev == NULL) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+    }
+    if (scanout_id >= HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
+        return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT;
+    }
+    pthread_mutex_lock(&dev->lock);
+    dev->cmd_count++;
+    if (resource_id != 0U) {
+        HengeGpuResourceSlot *res = find_resource_locked(dev, resource_id);
+        if (res == NULL) {
+            pthread_mutex_unlock(&dev->lock);
+            return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
+        }
+        if (width == 0U || height == 0U || width > 7680U || height > 4320U) {
+            pthread_mutex_unlock(&dev->lock);
+            return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+        }
+        uint64_t min_stride = (uint64_t)width * 4ULL;
+        uint64_t eff_stride = (stride0 >= min_stride) ? (uint64_t)stride0 : min_stride;
+        if (res->is_blob && res->blob_size > 0ULL) {
+            uint64_t end_bytes = (uint64_t)offset0 + eff_stride * (uint64_t)height;
+            if (end_bytes > res->blob_size) {
+                pthread_mutex_unlock(&dev->lock);
+                return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+            }
+        }
+        res->width = width;
+        res->height = height;
+        res->format = format;
+        res->stride = (uint32_t)eff_stride;
+    }
+    HengeVirtioGpuRespType resp = set_scanout_locked(dev, scanout_id, resource_id, x, y, width, height);
+    pthread_mutex_unlock(&dev->lock);
+    return resp;
+}
+
+/* ===================== Zero-VA-Reservation Sparse Hostmem Table ===================== */
+
+int henge_hostmem_init(HengeHostMemTable *table) {
+    if (table == NULL) {
+        return -1;
+    }
+    memset(table, 0, sizeof(*table));
+    pthread_mutex_t *mu = calloc(1U, sizeof(*mu));
+    if (mu == NULL) {
+        return -1;
+    }
+    pthread_mutex_init(mu, NULL);
+    HengeHostMemSlot *slots = calloc(HENGE_HOSTMEM_MAX_SLOTS, sizeof(*slots));
+    if (slots == NULL) {
+        pthread_mutex_destroy(mu);
+        free(mu);
+        return -1;
+    }
+    table->lock_opaque = mu;
+    table->capacity = HENGE_HOSTMEM_MAX_SLOTS;
+    __atomic_store_n(&table->slots, slots, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void henge_hostmem_destroy(HengeHostMemTable *table) {
+    if (table == NULL) {
+        return;
+    }
+    pthread_mutex_t *mu = (pthread_mutex_t *)table->lock_opaque;
+    if (mu != NULL) {
+        pthread_mutex_lock(mu);
+    }
+    HengeHostMemSlot *slots = table->slots;
+    __atomic_store_n(&table->shm_size, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&table->count, 0U, __ATOMIC_RELEASE);
+    __atomic_store_n(&table->slots, NULL, __ATOMIC_RELEASE);
+    if (mu != NULL) {
+        pthread_mutex_unlock(mu);
+        pthread_mutex_destroy(mu);
+        free(mu);
+    }
+    free(slots);
+    memset(table, 0, sizeof(*table));
+}
+
+void henge_hostmem_set_window(HengeHostMemTable *table, uint64_t shm_base, uint64_t shm_size) {
+    if (table == NULL) {
+        return;
+    }
+    pthread_mutex_t *mu = (pthread_mutex_t *)table->lock_opaque;
+    if (mu != NULL) {
+        pthread_mutex_lock(mu);
+    }
+    uint64_t seq = __atomic_load_n(&table->blob_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&table->blob_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_store_n(&table->shm_base, shm_base, __ATOMIC_RELAXED);
+    __atomic_store_n(&table->shm_size, shm_size, __ATOMIC_RELAXED);
+    __atomic_store_n(&table->blob_seq, seq + 2ULL, __ATOMIC_RELEASE);
+    if (mu != NULL) {
+        pthread_mutex_unlock(mu);
+    }
+}
+
+int henge_hostmem_map(HengeHostMemTable *table,
+                      uint32_t res_id,
+                      uint64_t shm_offset,
+                      uint64_t size,
+                      uint8_t *host_ptr,
+                      uint32_t flags) {
+    if (table == NULL || res_id == 0U || size == 0ULL || host_ptr == NULL) {
+        return -1;
+    }
+    if ((shm_offset & 0xFFFULL) != 0ULL) {
+        return -1;
+    }
+    pthread_mutex_t *mu = (pthread_mutex_t *)table->lock_opaque;
+    if (mu == NULL || table->slots == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(mu);
+    uint64_t base = table->shm_base;
+    uint64_t win_sz = table->shm_size;
+    if (win_sz == 0ULL || shm_offset >= win_sz || size > win_sz - shm_offset) {
+        pthread_mutex_unlock(mu);
+        return -1;
+    }
+    uint64_t gpa_start = base + shm_offset;
+    uint64_t gpa_end = gpa_start + size;
+    if (gpa_end < gpa_start) {
+        pthread_mutex_unlock(mu);
+        return -1;
+    }
+
+    uint32_t n = table->count;
+    if (n >= table->capacity) {
+        pthread_mutex_unlock(mu);
+        return -1;
+    }
+    /* Reject duplicate res_id or overlapping GPA intervals; find sorted insert position. */
+    uint32_t pos = n;
+    for (uint32_t i = 0U; i < n; i++) {
+        if (table->slots[i].res_id == res_id) {
+            pthread_mutex_unlock(mu);
+            return -1;
+        }
+        if (gpa_start < table->slots[i].gpa_end && gpa_end > table->slots[i].gpa_start) {
+            pthread_mutex_unlock(mu);
+            return -1;
+        }
+        if (pos == n && gpa_start < table->slots[i].gpa_start) {
+            pos = i;
+        }
+    }
+
+    uint64_t seq = __atomic_load_n(&table->blob_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&table->blob_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    if (pos < n) {
+        memmove(&table->slots[pos + 1U], &table->slots[pos],
+                (size_t)(n - pos) * sizeof(table->slots[0]));
+    }
+    table->slots[pos].gpa_start = gpa_start;
+    table->slots[pos].gpa_end = gpa_end;
+    table->slots[pos].host_ptr = host_ptr;
+    table->slots[pos].res_id = res_id;
+    table->slots[pos].flags = flags;
+    __atomic_store_n(&table->count, n + 1U, __ATOMIC_RELAXED);
+
+    __atomic_store_n(&table->blob_seq, seq + 2ULL, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(mu);
+    return 0;
+}
+
+int henge_hostmem_unmap(HengeHostMemTable *table, uint32_t res_id) {
+    if (table == NULL || res_id == 0U) {
+        return -1;
+    }
+    pthread_mutex_t *mu = (pthread_mutex_t *)table->lock_opaque;
+    if (mu == NULL || table->slots == NULL) {
+        return -1;
+    }
+    pthread_mutex_lock(mu);
+    uint32_t n = table->count;
+    uint32_t idx = n;
+    for (uint32_t i = 0U; i < n; i++) {
+        if (table->slots[i].res_id == res_id) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx == n) {
+        pthread_mutex_unlock(mu);
+        return -1;
+    }
+
+    uint64_t seq = __atomic_load_n(&table->blob_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&table->blob_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+    if (idx + 1U < n) {
+        memmove(&table->slots[idx], &table->slots[idx + 1U],
+                (size_t)(n - idx - 1U) * sizeof(table->slots[0]));
+    }
+    memset(&table->slots[n - 1U], 0, sizeof(table->slots[0]));
+    __atomic_store_n(&table->count, n - 1U, __ATOMIC_RELAXED);
+
+    __atomic_store_n(&table->blob_seq, seq + 2ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(mu);
+    return 0;
+}
+
+void henge_hostmem_clear(HengeHostMemTable *table) {
+    if (table == NULL) {
+        return;
+    }
+    pthread_mutex_t *mu = (pthread_mutex_t *)table->lock_opaque;
+    if (mu == NULL || table->slots == NULL) {
+        return;
+    }
+    pthread_mutex_lock(mu);
+    uint64_t seq = __atomic_load_n(&table->blob_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&table->blob_seq, seq + 1ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (table->count > 0U) {
+        memset(table->slots, 0, (size_t)table->count * sizeof(table->slots[0]));
+        __atomic_store_n(&table->count, 0U, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&table->blob_seq, seq + 2ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    pthread_mutex_unlock(mu);
+}
+
+uint32_t henge_hostmem_slot_count(const HengeHostMemTable *table) {
+    if (table == NULL) {
+        return 0U;
+    }
+    return __atomic_load_n(&table->count, __ATOMIC_ACQUIRE);
 }
