@@ -52,6 +52,9 @@ typedef struct {
     uint64_t              blob_id;
     uint64_t              blob_size;
     uint64_t              map_offset;
+    uint8_t              *blob_host_ptr;
+    uint64_t              blob_host_size;
+    uint32_t              scanout_offset0;
     uint8_t               uuid[16];
     uint32_t              dirty_x0;
     uint32_t              dirty_y0;
@@ -71,6 +74,8 @@ static void free_resource_buffers_locked(HengeGpuResourceSlot *res) {
     }
     free(res->pixels);
     res->pixels = NULL;
+    res->blob_host_ptr = NULL;
+    res->blob_host_size = 0ULL;
     free(res->backing);
     res->backing = NULL;
     res->backing_count = 0U;
@@ -896,6 +901,27 @@ int henge_virtio_gpu_get_scanout_rect(const HengeVirtioGpuDevice *dev,
     return 0;
 }
 
+static const uint8_t *resolve_scanout_base_locked(const HengeGpuResourceSlot *res) {
+    if (res == NULL || res->width == 0U || res->height == 0U || res->stride < res->width * 4U) {
+        return NULL;
+    }
+    if (res->pixels != NULL) {
+        return res->pixels;
+    }
+    if (!res->is_blob) {
+        return NULL;
+    }
+    uint64_t needed = (uint64_t)res->scanout_offset0 + (uint64_t)res->stride * (uint64_t)res->height;
+    if (res->blob_host_ptr != NULL && res->blob_host_size >= needed) {
+        return res->blob_host_ptr + res->scanout_offset0;
+    }
+    if (res->backing_count == 1U && res->backing != NULL &&
+        res->backing[0].host_ptr != NULL && res->backing[0].length >= needed) {
+        return res->backing[0].host_ptr + res->scanout_offset0;
+    }
+    return NULL;
+}
+
 int henge_virtio_gpu_get_scanout_frame(const HengeVirtioGpuDevice *dev,
                                        uint32_t scanout_id,
                                        const uint8_t **out_pixels,
@@ -910,14 +936,15 @@ int henge_virtio_gpu_get_scanout_frame(const HengeVirtioGpuDevice *dev,
     HengeGpuScanoutState *sc = &mut->scanouts[scanout_id];
     uint32_t res_id = sc->resource_id;
     HengeGpuResourceSlot *res = find_resource_locked(mut, res_id);
-    if (res == NULL || res->pixels == NULL || res->width == 0U || res->height == 0U) {
+    const uint8_t *base_ptr = resolve_scanout_base_locked(res);
+    if (base_ptr == NULL) {
         pthread_mutex_unlock(&mut->lock);
         return -1;
     }
     uint32_t frame_x = 0U, frame_y = 0U, frame_w = 0U, frame_h = 0U;
     clamp_scanout_rect_locked(sc, res, &frame_x, &frame_y, &frame_w, &frame_h);
     if (out_pixels != NULL) {
-        *out_pixels = res->pixels + (size_t)frame_y * (size_t)res->stride + (size_t)frame_x * 4U;
+        *out_pixels = base_ptr + (size_t)frame_y * (size_t)res->stride + (size_t)frame_x * 4U;
     }
     if (out_width != NULL) {
         *out_width = frame_w;
@@ -942,7 +969,7 @@ int henge_virtio_gpu_consume_scanout_dirty(HengeVirtioGpuDevice *dev,
     pthread_mutex_lock(&dev->lock);
     HengeGpuScanoutState *sc = &dev->scanouts[scanout_id];
     HengeGpuResourceSlot *res = find_resource_locked(dev, sc->resource_id);
-    if (res == NULL || res->pixels == NULL || res->width == 0U || res->height == 0U) {
+    if (resolve_scanout_base_locked(res) == NULL) {
         sc->force_full_dirty = false;
         pthread_mutex_unlock(&dev->lock);
         return -1;
@@ -1338,9 +1365,17 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
         }
 
         case HENGE_VIRTIO_GPU_CMD_RESOURCE_FLUSH: {
-            if (resource_id == 0U || find_resource_locked(dev, resource_id) == NULL) {
+            HengeGpuResourceSlot *res = find_resource_locked(dev, resource_id);
+            if (resource_id == 0U || res == NULL) {
                 resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
                 break;
+            }
+            if (res->is_blob && res->width > 0U && res->height > 0U) {
+                res->dirty_valid = true;
+                res->dirty_x0 = 0U;
+                res->dirty_y0 = 0U;
+                res->dirty_x1 = res->width;
+                res->dirty_y1 = res->height;
             }
             dev->flush_count++;
             break;
@@ -1721,8 +1756,29 @@ HengeVirtioGpuRespType henge_virtio_gpu_unmap_blob(HengeVirtioGpuDevice *dev,
     }
     res->is_mapped = false;
     res->map_offset = 0ULL;
+    res->blob_host_ptr = NULL;
+    res->blob_host_size = 0ULL;
     pthread_mutex_unlock(&dev->lock);
     return HENGE_VIRTIO_GPU_RESP_OK_NODATA;
+}
+
+int henge_virtio_gpu_set_blob_host_ptr(HengeVirtioGpuDevice *dev,
+                                       uint32_t resource_id,
+                                       void *host_ptr,
+                                       uint64_t size) {
+    if (dev == NULL || resource_id == 0U) {
+        return -1;
+    }
+    pthread_mutex_lock(&dev->lock);
+    HengeGpuResourceSlot *res = find_resource_locked(dev, resource_id);
+    if (res == NULL || !res->is_blob) {
+        pthread_mutex_unlock(&dev->lock);
+        return -1;
+    }
+    res->blob_host_ptr = (uint8_t *)host_ptr;
+    res->blob_host_size = (host_ptr != NULL) ? size : 0ULL;
+    pthread_mutex_unlock(&dev->lock);
+    return 0;
 }
 
 bool henge_virtio_gpu_resource_is_mapped(const HengeVirtioGpuDevice *dev,
@@ -1785,6 +1841,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *d
         res->height = height;
         res->format = format;
         res->stride = (uint32_t)eff_stride;
+        res->scanout_offset0 = offset0;
     }
     HengeVirtioGpuRespType resp = set_scanout_locked(dev, scanout_id, resource_id, x, y, width, height);
     pthread_mutex_unlock(&dev->lock);

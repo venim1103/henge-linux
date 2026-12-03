@@ -69,6 +69,7 @@ int henge_gpu_swapchain_publish_metal_texture(HengeGpuSwapchain *sc,
                                               bool is_srgb);
 int henge_gpu_swapchain_get_front(const HengeGpuSwapchain *sc,
                                   HengeGpuSwapchainSlot *out_slot);
+void henge_gpu_swapchain_clear_front(HengeGpuSwapchain *sc);
 uint32_t henge_gpu_swapchain_slot_count(const HengeGpuSwapchain *sc);
 
 /*

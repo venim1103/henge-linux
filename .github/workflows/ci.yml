@@ -178,6 +178,10 @@ jobs:
             echo "ERROR: Expected compiled Assets.car app icon catalog in HengeLinux.app!" >&2
             exit 1
           }
+          test -s "$APP_BUNDLE/Frameworks/MoltenVK.framework/MoltenVK" || {
+            echo "ERROR: Expected embedded MoltenVK.framework in HengeLinux.app/Frameworks/!" >&2
+            exit 1
+          }
           APP_PLIST="$APP_BUNDLE/Info.plist"
           EXT_PLIST="$APP_BUNDLE/PlugIns/HengeLinuxJITExtension.appex/Info.plist"
           python3 -c '
@@ -208,6 +212,7 @@ jobs:
             otool -l "$APP_BUNDLE/HengeLinux" | grep -A 4 "LC_BUILD_VERSION" >&2
             exit 1
           }
+          codesign --force --sign - "$APP_BUNDLE/Frameworks/MoltenVK.framework"
           codesign --force --sign - --entitlements ios/JITExtension/HengeLinuxJITExtension.entitlements "$APP_BUNDLE/PlugIns/HengeLinuxJITExtension.appex"
           codesign --force --sign - --entitlements ios/HengeLinux.entitlements "$APP_BUNDLE"
           mkdir -p build/ipa/Payload
