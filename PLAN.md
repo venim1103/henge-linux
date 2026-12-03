@@ -87,6 +87,7 @@ henge-linux/
 ├── docs/
 │   ├── icon.svg                    # Vector HengeLinux dark-grey app icon
 │   ├── HengeLinux v3.0 GPU Architecture.pdf # Phase 7 / v0.3.0 GPU architecture blueprint
+│   ├── VULKAN_GPU_ARCHITECTURE.md  # Phase 8 / v0.4.0–v0.5.0 Vulkan 1.3/1.4, Compute & Higher OpenGL (Venus + MoltenVK/KosmicKrisp + Zink) blueprint
 │   ├── RESEARCH.md                 # Deep technical review of WindowsiOS and 6 Linux-on-iOS architectures
 │   └── SETUP.md                    # Step-by-step v0.3.1 SideStore/AltStore, StikDebug, VirGL 3D, multi-distro & troubleshooting guide
 └── .github/workflows/
@@ -352,3 +353,67 @@ Phase 7 (`v0.3.0`) implements the full blueprint in [`docs/HengeLinux v3.0 GPU A
 - **Phase 0.3.0-C (Zero-Copy Surfaces, Shader Cache & Governance):** 2-slot RAII `IOSurfaceRef` + `MTLSharedEvent` swapchains (`host/henge_gpu_surface.{h,c}`), explicit sRGB encoding, bounded `64 MiB` LRU disk shader cache, Jetsam VRAM budgets (`256 / 512 / 1,024 MiB` + `320 MiB` floor), thermal step-down pacing (`.serious` → `40 Hz`, `.critical` → `30 Hz`), `120 Hz` ProMotion EDID, `4K UHD` external preset, and `num_scanouts = 2`.
 - **Phase 0.3.0-D (4-Tab iOS UI Overhaul & Wayland Desktop):** Four-tab SwiftUI launcher (**Machines**, **Hardware**, **Images & Disks**, **Information**), unified `HengeStatusTone` semantic colors, overflow-safe `SessionView` top bar, Live Performance HUD Pill, 5-frame 3D Crash-Sentinel Recovery Banner, Saved Log tail viewer, dark-grey native app icon (`scripts/make_icon.swift`), and `henge-install-desktop [--wayland|--x11]` (`labwc` + LXQt Wayland GLES2 or Openbox/Xorg + SDDM).
 - **`v0.3.1` Native OpenGL ES 3.0, `wgpu` GPU & Stability Hardening:** Unlocked native guest **OpenGL ES 3.0** + `GL_ARB_uniform_buffer_object` (`max_uniform_blocks` `12 → 13`), patched `virglrenderer` `use_integer()` + GLES 3.0 `signed/unsigned_int_bitmask` for ANGLE Metal integer vertex attributes (`wgpu`/WordCraft), added `GL_KHR_debug` error logging, isolated shared `egl_blit_ctx` with `alloc_generation` + pre-resize teardown + `IOSurfaceGetID()` caching, disabled ANGLE ES 3.0 dual-source blending (`max_dual_source_render_targets = 0` + `VIRGL_OBJECT_BLEND` sanitizer), added tiered Jetsam VRAM floor (`320 MiB` large / `64 MiB` critical), `16,384`-entry `ATTACH_BACKING` + 1D staging buffer VRAM exemption, non-blocking `poll(POLLOUT)` console `stderr` capture (`0x8BADF00D` fix), async `SerialTerminalCanvasView` responder coalescing, Ubuntu rotation scanout/`simpledrm` isolation & `ttyAMA0` repeat-key fixes, opt-in `num_scanouts = 2`, `stop_requested = 0` multi-boot reset, full Ubuntu/Debian LXQt menu packages, non-deprecated `CIDATA` user passwords, hardware-aware safe RAM/CPU presets, and grouped session top-bar input icons.
+
+---
+
+## 9. Phase 8 (`v0.4.0` – `v0.5.0` Planned): Hardware-Accelerated Vulkan 1.3/1.4, Compute & Higher OpenGL via VirtIO-GPU Venus
+
+*(Full feasibility study, empirical benchmarks, Jetsam models, and risk register in [`docs/VULKAN_GPU_ARCHITECTURE.md`](docs/VULKAN_GPU_ARCHITECTURE.md).)*
+
+Empirical probing on Apple A18 Pro (`fecd18f`) confirmed ANGLE Metal (`ANGLE 2.1.1`) hits a structural **OpenGL ES 3.0** ceiling (`srgb_ctrl=0`, `cond_rend=0`, `tbo=0`, no ES 3.1 compute/SSBOs). Phase 8 expands HengeLinux's VirtIO-GPU PCIe device (`0x1af4:0x1050`) to **VirtIO-GPU 1.2+ with in-process Venus**, targeting **Vulkan 1.3 / 1.4**, **Vulkan Compute**, and **OpenGL ES 3.1+ / Desktop OpenGL 3.3–4.x** (via guest Mesa Zink) across **iOS 18.0–27+**.
+
+### 9.1 Implementation Milestones & Work Breakdown
+
+#### Milestone 8.1 (Phase 4A) — VirtIO-GPU 1.2+ Protocol & Software MMU Zero-Copy Hostmem BAR
+*Target: Core bus, MMU, and protocol foundation with zero regression to `v0.3.1` VirGL 3D.*
+
+- [ ] **PCIe BAR 4 Shared Memory Aperture (`scripts/apply_upstream_patches.py` → `devices/virtio.{h,c}`, `devices/winvirt.c`):**
+  - Add `hv_virtio_add_shm_region(HvVirtio *v, uint8_t shmid, int bar, uint64_t size)` attaching a 64-bit prefetchable BAR 4/5 (`2 GiB` standard / `4–8 GiB` entitled) in GPEX's 512 GiB High MMIO window (`0x80_0000_0000+`).
+  - Chain a 24-byte `VIRTIO_PCI_CAP_SHARED_MEMORY_CFG` (`cfg_type = 8`, `bar = 4`, `id = 1` `VIRTIO_GPU_SHM_ID_HOST_VISIBLE`) into PCIe config capability space and publish the programmed BAR GPA range to `HvMachine` via `on_config_write`.
+- [ ] **Zero-VA-Reservation Sparse Blob Table (`scripts/apply_upstream_patches.py` → `core/machine.h`, `core/mmu.c`):**
+  - Add up to `4,096` sorted `HvHostMemSlot` entries (`gpa_start`, `gpa_end`, `host_ptr`, `res_id`, `flags`) guarded by a writer lock + atomic seqlock (`blob_seq`) — avoiding contiguous 4 GiB host VA reservations that would exhaust SideStore Free's `~7.38 GiB` VA ceiling.
+  - Extend `tlb_fill()` in `core/mmu.c` to resolve `[vgpu_shm_base, vgpu_shm_end)` hits into zero-exit software-TLB addends (`e->exec_tag = HV_TLB_INVALID`, no `code_pages`/`page_gen` overhead) for direct Apple Silicon UMA access.
+  - Implement the **3-step cross-vCPU TLB shootdown** on `RESOURCE_UNMAP_BLOB` / `RESOURCE_UNREF`: unpublish slot + bump `blob_seq` → `hv_machine_kick_all()` + wait for all vCPUs to flush TLB and verify even `walk_seq` parity → only then call `virgl_renderer_resource_unmap()`.
+- [ ] **VirtIO-GPU 1.2+ State Machine & Per-Context Timeline Fences (`host/henge_virtio_gpu.{h,c}`, `host/henge_virgl_worker.{h,c}`):**
+  - Add `HENGE_VIRTIO_GPU_CAPSET_VENUS = 4`, opcodes `0x010B` (`ASSIGN_UUID`), `0x010C` (`CREATE_BLOB`), `0x010D` (`SET_SCANOUT_BLOB`), `0x0208` (`MAP_BLOB`), `0x0209` (`UNMAP_BLOB`), and responses `0x1105` (`RESP_OK_RESOURCE_UUID`), `0x1106` (`RESP_OK_MAP_INFO`).
+  - Wire `CTX_CREATE` `context_init` (`virgl_renderer_context_create_with_flags`), per-context `capset_id` tracking, and `VIRTIO_GPU_F_BLOB_ALIGNMENT` (`16384`) advertisement.
+  - Upgrade `w->virgl_cbs.version` to `3+` (`write_context_fence`) and replace the single global `fence_head` with per-`(ctx_id, ring_idx)` timeline fence queues.
+- [ ] **Unit Tests (`tests/test_core.c`):**
+  - Cover Sparse Blob Table lookup/binary-search/unmap invariants, `CTX_CREATE` `context_init` parsing, per-`(ctx_id, ring_idx)` fence ordering, `HOST3D` blob VRAM OOM rejection, and `SET_SCANOUT_BLOB` bounds checks under both `HV_TLB_PAGE_BITS=12` and `14`.
+- **Phase 4A Exit Gate:** Linux CI (`test_core` 4 KiB + 16 KiB) green; guest kernel `dmesg` confirms `+virgl +edid +resource_blob +context_init` and PCIe BAR 4 mapped at `0x80_0000_0000+` with existing VirGL 3D desktops unaffected.
+
+#### Milestone 8.2 (Phase 4B — `v0.4.0` Release Target) — In-Process Venus + MoltenVK `1.4.x` (iOS 18.0–27+)
+*Target: Shipping hardware-accelerated Vulkan 1.3/1.4 & Vulkan Compute across all iOS 18.0–27+ devices.*
+
+- [ ] **iOS GPU Dependency Pipeline (`scripts/build_ios_gpu_deps.sh`, `scripts/patch_gpu_deps.py`, `.github/workflows/ci.yml`):**
+  - Pin upstream **`virglrenderer 1.2.x` / `main`** (never `0.10.4e`, avoiding `VK_MESA_venus_protocol` ABI mismatches) compiled with `-Dvenus=true -Drender-server=false -Ddrm=disabled -Dminigbm_allocation=false -Dvulkan-dload=true` + `Mako` in build venv.
+  - Apply Darwin/iOS patches: `8 MiB` pthread stack on `vkr_ring` threads (`pthread_attr_setstacksize`), `VK_EXT_external_memory_metal` interop hooks, and `GUEST` blob 16 KiB alignment staging fallback.
+  - Cross-compile **`MoltenVK.framework` (`1.4.2` / `1.4.3`)** for `arm64-apple-ios18.0` (pinning Vulkan headers ahead of `VK_KHR_portability_subset` removal), including the BDA deferred-release fix (`KhronosGroup/MoltenVK#2876`) and `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS = 0` compute watchdog guard.
+  - Embed `MoltenVK.framework` in `HengeLinux.app/Frameworks/` (`ios/project.yml`), update `ios-arm64-gpu-deps` CI cache keys, and record exact SHAs/licenses in `THIRD_PARTY_NOTICES.md`.
+- [ ] **Zero-Copy Metal Scanout & `willResignActive` Venus Gate (`host/henge_gpu_surface.{h,c}`, `host/henge_virgl_worker.{h,c}`, `scripts/apply_upstream_patches.py`, `ios/Sources/MetalLifecycleGuard.swift`):**
+  - Export Venus `SET_SCANOUT_BLOB` textures via `VK_EXT_external_memory_metal` (`id<MTLTexture>` + `MTLSharedEvent`) directly into `HengeGpuSwapchain` and `devices/fb_metal.m` (bypassing ANGLE).
+  - Wrap `vkQueueSubmit`, `vkQueueSubmit2`, and `vkQueuePresentKHR` in `-Dvulkan-dload=true` with `pthread_rwlock_t g_venus_gpu_gate` + `g_venus_paused`; drain active `VkDevice`s via `vkDeviceWaitIdle()` synchronously inside `MetalLifecycleGuard.pauseRendering()` (250 ms budget) on `willResignActive`.
+- [ ] **Jetsam Governance, Lazy Init & UI (`host/henge_txm_jit.{h,c}`, `ios/Sources/HengeVMBridge.{h,mm}`, `ios/Sources/GraphicsAndTelemetryUI.swift`, `guest/install.sh`):**
+  - Gate `HOST3D` `RESOURCE_CREATE_BLOB` with `henge_gpu_check_vram_budget()` (`320 MiB` / `64 MiB` tiered floor) and clamp host `VK_EXT_memory_budget` dynamically to `min(vram_cap, os_proc_available_memory() - 320 MiB)`.
+  - Initialize Vulkan lazily on first `CAPSET_VENUS` context; add `Hybrid VirGL + Vulkan` and `Venus Vulkan + Zink` (`VIRGL_RENDERER_NO_VIRGL`) modes + reserve tiers in `henge_gpu_ram_reserve_mib()`.
+  - Raise `Library/Caches/HengeShaders/` LRU budget from `64 MiB` to `128 MiB` (namespaced per driver/OS/GPU) and add `vulkan-virtio` / `mesa-vulkan-drivers` + `vulkaninfo` setup (with Debian 13 WSI guard) to `guest/install.sh`.
+- **Phase 4B (`v0.4.0`) Exit Gate (Physical iPhone A18 Pro + iOS 18 Device):**
+  - `vulkaninfo --summary` enumerates `Virtio-GPU Venus (Apple ...)` reporting Vulkan `1.3`/`1.4`.
+  - `vkcube` presents smoothly via zero-copy `SET_SCANOUT_BLOB`.
+  - `llama-bench` (`ggml-vulkan`, `-ngl 99`, `--threads 2`, without `-fa 1`) beats guest CPU on prompt processing without ~2 s Metal watchdog timeouts.
+  - 20 consecutive app-switcher `willResignActive` / `didBecomeActive` cycles complete with zero `VK_ERROR_DEVICE_LOST` or Jetsam kills; intentional over-budget allocation returns `VK_ERROR_OUT_OF_DEVICE_MEMORY` cleanly.
+
+#### Milestone 8.3 (Phase 4C — `v0.4.5` / `v0.5.0` Target) — Metal 4 KosmicKrisp Fast Path & Guest Mesa Zink (iOS 26.0+)
+*Target: Khronos-conformant Vulkan 1.4, OpenGL ES 3.1+ compute, and Desktop OpenGL 3.3–4.x on iOS 26+ Apple7+ devices.*
+
+- [ ] **Two-Stage `KosmicKrisp.framework` Build (`scripts/build_ios_gpu_deps.sh`, `scripts/patch_gpu_deps.py`, `ios/project.yml`):**
+  - Stage 1: build host-native `mesa_clc` (Homebrew `llvm 20.1.8+`, `libclc`, `spirv-llvm-translator`, `spirv-tools`, strictly build-time — never bundled).
+  - Stage 2: cross-compile `KosmicKrisp.framework` (`arm64-apple-ios26.0`, weak-linked Metal 4 so `.ipa` launches cleanly on iOS 18–25) and embed alongside `MoltenVK.framework`.
+- [ ] **Dynamic Backend Dispatch & Disk Pipeline Cache (`host/henge_virgl_worker.c`, `host/henge_gpu_surface.c`, `GraphicsAndTelemetryUI.swift`):**
+  - Runtime picker (`Auto` / `MoltenVK` / `KosmicKrisp [iOS 26+]`) auto-selecting `@rpath/KosmicKrisp.framework/KosmicKrisp` when `@available(iOS 26.0, *)` and `device.supportsFamily(.apple7)` hold.
+  - Persist `MTLBinaryArchive` / `MTL4Archive` caches inside `Library/Caches/HengeShaders/` to eliminate cold-start shader compilation stalls.
+- [ ] **Guest Mesa Zink Integration (`guest/install.sh`):**
+  - Provide `henge-gl-zink` wrapper (`MESA_LOADER_DRIVER_OVERRIDE=zink`), enable CPU triangle-fan lowering on KosmicKrisp, selectively expose `VK_EXT_custom_border_color`, and expose opt-in `MESA_KK_EXPERIMENTAL=soft_fp64` toggle for OpenGL 4.0+ workloads.
+- **Phase 4C Exit Gate (Physical iPhone A18 Pro / M-Series iPad on iOS 26/27):**
+  - `glxinfo -B` / `es2_info` under Zink exposes **OpenGL ES 3.1** (compute/SSBOs) and **OpenGL 3.3+ Core** (scaling toward 4.3–4.6 as upstream KosmicKrisp XFB & mesh-shader GS/TS mature).
+  - Blender's Vulkan viewport renders hardware-accelerated frames inside Arch/Ubuntu ARM64; Chromium `--use-angle=vulkan` WebGL2 validated empirically against Mesa `26.3+` KosmicKrisp.

@@ -111,10 +111,11 @@ HengeLinux eliminates cross-architecture IR overhead completely:
 
 ### Documentation Index
 - **[`docs/SETUP.md`](docs/SETUP.md)** — Full iOS 18–27+ sideloading, StikDebug JIT, VirGL 3D, desktop setup, and troubleshooting guide.
-- **[`PLAN.md`](PLAN.md)** — Engineering architecture, module map, platform invariants, and Phase 1–7 milestones.
+- **[`PLAN.md`](PLAN.md)** — Engineering architecture, module map, platform invariants, and Phase 1–8 milestones.
 - **[`HANDOVER.md`](HANDOVER.md)** — Detailed commit history, file inventory, and CI build/debugging reference.
 - **[`docs/RESEARCH.md`](docs/RESEARCH.md)** — Technical comparison of `WindowsiOS`/`HengeVM` and Linux-on-iOS virtualization approaches.
 - **[`docs/HengeLinux v3.0 GPU Architecture.pdf`](docs/HengeLinux%20v3.0%20GPU%20Architecture.pdf)** — Deep-dive blueprint for the `v0.3.0` Two-Tier Metal GPU & VirGL stack.
+- **[`docs/VULKAN_GPU_ARCHITECTURE.md`](docs/VULKAN_GPU_ARCHITECTURE.md)** — Technical feasibility study & `v0.4.0`–`v0.5.0` architectural blueprint for VirtIO-GPU Venus (**Vulkan 1.3/1.4**, **Vulkan Compute**, **MoltenVK `1.4.x` / Metal 4 KosmicKrisp**, and **Mesa Zink** higher OpenGL).
 - **[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)** — GPLv3 §5a / §6(d) attribution and pinned source provenance.
 
 ---
@@ -125,6 +126,7 @@ HengeLinux eliminates cross-architecture IR overhead completely:
 2. **Phase 5 (`v0.1.0`) — Live Arch Linux & LXQt Desktop on iOS:** Upstream patcher (`scripts/apply_upstream_patches.py`), cached iOS static deps, editable Guest RAM, native `/dev/uinput` HID bridge, and automated Arch Linux ARM64 guest image CI.
 3. **Phase 6 (`v0.2.0` – `v0.2.5`) — Multi-Distro ARM64 Linux & iOS 18–27+ Generalization:** iOS `18.0` floor (`CLASSIC`/`TXM_BROKER` JIT), Multi-VM `VMStore`, in-app Distro & Firmware Gallery, streaming QCOW2 (`zlib`+`zstd`), `CIDATA` seeder, APFS sparse disk expansion, `virtio-input`/`virtio-blk`/`virtio-gpu` 2D KMS, native VT100 `ttyAMA0` terminal, USB-C/HDMI External Display + OLED Screen Saver, `GCKeyboard`/`GCMouse`, `AVAudioSession`, and static `musl` guest agent.
 4. **Phase 7 (`v0.3.0` – `v0.3.1`) — Two-Tier Metal GPU Acceleration, Native OpenGL ES 3.0 & Stability Hardening:** Enhanced 2D KMS (native Metal hardware cursor + dirty-rect uploads), async zero-copy **VirGL 3D via ANGLE Metal** (`libvirglrenderer 1.2.0` + `libepoxy 1.5.10` + `ANGLE chromium/7578`, native guest **OpenGL ES 3.0** UBO + integer vertex attribute support for `wgpu`, isolated shared `egl_blit_ctx` + `alloc_generation`/`IOSurfaceGetID()` swapchains, `64 MiB` shader cache, ES 3.0 sampler-wrap & dual-source blend sanitization, tiered Jetsam VRAM floor, `16,384`-entry `ATTACH_BACKING`, opt-in dual-scanout, thermal/ProMotion pacing), non-blocking `stderr` watchdog safety, clean multi-boot restarts, Ubuntu rotation/`simpledrm` isolation & full LXQt desktop installer, **4-tab SwiftUI launcher**, safe Jetsam device presets, grouped session top-bar inputs, Live Performance HUD, and dark-grey native app icon.
+5. **Phase 8 (`v0.4.0` – `v0.5.0`, Planned) — VirtIO-GPU Venus Vulkan 1.3/1.4, Compute & Higher OpenGL (`docs/VULKAN_GPU_ARCHITECTURE.md`):** Dual-context VirtIO-GPU 1.2+ (`F_RESOURCE_BLOB`, `F_CONTEXT_INIT`, `F_RESOURCE_UUID`, per-`(ctx_id, ring_idx)` timeline fences), 64-bit PCIe BAR 4 + Zero-VA-Reservation Sparse Blob Table with 3-step cross-vCPU TLB shootdown in `core/mmu.c`, in-process `virglrenderer` Venus (`-Dvenus=true -Drender-server=false -Dvulkan-dload=true`), tiered **`MoltenVK.framework` (`1.4.x`, iOS 18–27+)** and **`KosmicKrisp.framework` (Metal 4, iOS 26+ Apple7+)** backends, zero-copy `VK_EXT_external_memory_metal` scanout, `willResignActive` multi-threaded `vkQueueSubmit` pause gate, Jetsam VRAM blob governance, and guest **Mesa Zink** for **OpenGL ES 3.1+** and **Desktop OpenGL 3.3–4.x**.
 
 ---
 
