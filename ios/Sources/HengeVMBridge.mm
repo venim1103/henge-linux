@@ -226,6 +226,10 @@ static void henge_on_vm_exit(int reason) {
     return hengelinux_console_total_bytes();
 }
 
+- (uint64_t)engineLogTotalBytes {
+    return hengelinux_engine_log_total_bytes();
+}
+
 - (uint64_t)serialTotalBytes {
     return hengelinux_serial_total_bytes();
 }
@@ -264,6 +268,20 @@ static void henge_on_vm_exit(int reason) {
         return @"";
     }
     size_t n = hengelinux_copy_console_log(buf, 65536U);
+    NSString *str = [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
+    if (str == nil) {
+        str = [[NSString alloc] initWithBytes:buf length:n encoding:NSISOLatin1StringEncoding] ?: @"";
+    }
+    std::free(buf);
+    return str;
+}
+
+- (NSString *)copyEngineLog {
+    char *buf = static_cast<char *>(std::malloc(65536U));
+    if (buf == nullptr) {
+        return @"";
+    }
+    size_t n = hengelinux_copy_engine_log(buf, 65536U);
     NSString *str = [[NSString alloc] initWithBytes:buf length:n encoding:NSUTF8StringEncoding];
     if (str == nil) {
         str = [[NSString alloc] initWithBytes:buf length:n encoding:NSISOLatin1StringEncoding] ?: @"";

@@ -484,14 +484,20 @@ void hengelinux_reset_suspend_counter(void) {
 }
 
 #define HENGE_CONSOLE_RING_BYTES 65536U
+#define HENGE_ENGINE_RING_BYTES  65536U
 
 static pthread_mutex_t g_console_mutex = PTHREAD_MUTEX_INITIALIZER;
 static char g_console_ring[HENGE_CONSOLE_RING_BYTES];
 static size_t g_console_head = 0U;
 static size_t g_console_len = 0U;
 static atomic_uint_fast64_t g_console_total_bytes = 0ULL;
+static char g_engine_ring[HENGE_ENGINE_RING_BYTES];
+static size_t g_engine_head = 0U;
+static size_t g_engine_len = 0U;
+static atomic_uint_fast64_t g_engine_total_bytes = 0ULL;
 static FILE *g_console_log_fp = NULL;
-static atomic_int g_console_pipe_read_fd = -1;
+static atomic_int g_console_stdout_pipe_read_fd = -1;
+static atomic_int g_console_stderr_pipe_read_fd = -1;
 static int g_console_orig_stderr_fd = -1;
 static bool g_console_capture_started = false;
 static atomic_bool g_guest_hid_bridge_ready = false;
@@ -576,84 +582,170 @@ static void console_ring_append_bytes_locked(const char *data, size_t len) {
     atomic_fetch_add_explicit(&g_console_total_bytes, (uint64_t)len, memory_order_release);
 }
 
-static void *console_capture_reader_thread(void *opaque) {
-    (void)opaque;
+static void engine_ring_append_bytes_locked(const char *data, size_t len) {
+    if (data == NULL || len == 0U) {
+        return;
+    }
+    const char *src = data;
+    size_t remaining = len;
+    if (remaining > HENGE_ENGINE_RING_BYTES) {
+        src += (remaining - HENGE_ENGINE_RING_BYTES);
+        remaining = HENGE_ENGINE_RING_BYTES;
+    }
+
+    size_t first = HENGE_ENGINE_RING_BYTES - g_engine_head;
+    if (first > remaining) {
+        first = remaining;
+    }
+    memcpy(g_engine_ring + g_engine_head, src, first);
+    if (remaining > first) {
+        memcpy(g_engine_ring, src + first, remaining - first);
+    }
+
+    g_engine_head = (g_engine_head + remaining) % HENGE_ENGINE_RING_BYTES;
+    if (g_engine_len + remaining >= HENGE_ENGINE_RING_BYTES) {
+        g_engine_len = HENGE_ENGINE_RING_BYTES;
+    } else {
+        g_engine_len += remaining;
+    }
+
+    atomic_fetch_add_explicit(&g_engine_total_bytes, (uint64_t)len, memory_order_release);
+}
+
+typedef struct {
+    char   pending[20];
+    size_t match_pos;
+    bool   dropping_line;
+} HengeAgFilterState;
+
+static size_t filter_attribute_graph_bytes(HengeAgFilterState *st,
+                                           const char *in_buf,
+                                           size_t in_len,
+                                           char *out_buf) {
     static const char kAgPrefix[] = "=== AttributeGraph:";
     const size_t kAgPrefixLen = sizeof(kAgPrefix) - 1U;
+    size_t out_len = 0U;
+    for (size_t i = 0U; i < in_len; ++i) {
+        char ch = in_buf[i];
+        if (st->dropping_line) {
+            if (ch == '\n') {
+                st->dropping_line = false;
+            }
+            continue;
+        }
+        if (ch == kAgPrefix[st->match_pos]) {
+            st->pending[st->match_pos++] = ch;
+            if (st->match_pos == kAgPrefixLen) {
+                st->match_pos = 0U;
+                st->dropping_line = true;
+            }
+            continue;
+        }
+        if (st->match_pos > 0U) {
+            memcpy(out_buf + out_len, st->pending, st->match_pos);
+            out_len += st->match_pos;
+            st->match_pos = 0U;
+            if (ch == kAgPrefix[0]) {
+                st->pending[st->match_pos++] = ch;
+                continue;
+            }
+        }
+        out_buf[out_len++] = ch;
+    }
+    return out_len;
+}
+
+static void forward_to_orig_stderr_nonblock(const char *buf, size_t len) {
+    if (g_console_orig_stderr_fd < 0 || len == 0U) {
+        return;
+    }
+    struct pollfd pfd;
+    pfd.fd = g_console_orig_stderr_fd;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    int prc = poll(&pfd, 1, 0);
+    if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+        close(g_console_orig_stderr_fd);
+        g_console_orig_stderr_fd = -1;
+    } else if (prc > 0 && (pfd.revents & POLLOUT) != 0) {
+        ssize_t wrc = write(g_console_orig_stderr_fd, buf, len);
+        if (wrc < 0 && (errno == EPIPE || errno == EBADF)) {
+            close(g_console_orig_stderr_fd);
+            g_console_orig_stderr_fd = -1;
+        }
+    }
+}
+
+static void *console_capture_reader_thread(void *opaque) {
+    (void)opaque;
     char buf[2048];
-    char filtered[2068];
-    char pending[sizeof(kAgPrefix)];
-    size_t match_pos = 0U;
-    bool dropping_line = false;
+    char filtered[2080];
+    HengeAgFilterState stdout_filter;
+    HengeAgFilterState stderr_filter;
+    memset(&stdout_filter, 0, sizeof(stdout_filter));
+    memset(&stderr_filter, 0, sizeof(stderr_filter));
 
     while (true) {
-        int fd = atomic_load_explicit(&g_console_pipe_read_fd, memory_order_acquire);
-        if (fd < 0) {
+        int out_fd = atomic_load_explicit(&g_console_stdout_pipe_read_fd, memory_order_acquire);
+        int err_fd = atomic_load_explicit(&g_console_stderr_pipe_read_fd, memory_order_acquire);
+        if (out_fd < 0 && err_fd < 0) {
             break;
         }
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n < 0) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 0U;
+        int idx_out = -1;
+        int idx_err = -1;
+        if (out_fd >= 0) {
+            idx_out = (int)nfds;
+            pfds[nfds].fd = out_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (err_fd >= 0) {
+            idx_err = (int)nfds;
+            pfds[nfds].fd = err_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        int prc = poll(pfds, nfds, -1);
+        if (prc < 0) {
             if (errno == EINTR) {
                 continue;
             }
             break;
         }
-        if (n == 0) {
-            break;
-        }
-        if (g_console_orig_stderr_fd >= 0) {
-            struct pollfd pfd;
-            pfd.fd = g_console_orig_stderr_fd;
-            pfd.events = POLLOUT;
-            pfd.revents = 0;
-            int prc = poll(&pfd, 1, 0);
-            if (prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
-                close(g_console_orig_stderr_fd);
-                g_console_orig_stderr_fd = -1;
-            } else if (prc > 0 && (pfd.revents & POLLOUT) != 0) {
-                ssize_t wrc = write(g_console_orig_stderr_fd, buf, (size_t)n);
-                if (wrc < 0 && (errno == EPIPE || errno == EBADF)) {
-                    close(g_console_orig_stderr_fd);
-                    g_console_orig_stderr_fd = -1;
+        if (idx_err >= 0 && (pfds[idx_err].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            ssize_t n = read(err_fd, buf, sizeof(buf));
+            if (n > 0) {
+                forward_to_orig_stderr_nonblock(buf, (size_t)n);
+                size_t out_len = filter_attribute_graph_bytes(&stderr_filter, buf, (size_t)n, filtered);
+                if (out_len > 0U) {
+                    pthread_mutex_lock(&g_console_mutex);
+                    console_ring_append_bytes_locked(filtered, out_len);
+                    engine_ring_append_bytes_locked(filtered, out_len);
+                    pthread_mutex_unlock(&g_console_mutex);
                 }
+            } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                atomic_store_explicit(&g_console_stderr_pipe_read_fd, -1, memory_order_release);
+                close(err_fd);
             }
         }
-
-        /* Strip noisy host SwiftUI/UIKit AttributeGraph stderr cycles so they
-         * never flood the guest ttyAMA0 ring buffer or trigger UI feedback loops. */
-        size_t out_len = 0U;
-        for (ssize_t i = 0; i < n; ++i) {
-            char ch = buf[i];
-            if (dropping_line) {
-                if (ch == '\n') {
-                    dropping_line = false;
+        if (idx_out >= 0 && (pfds[idx_out].revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+            ssize_t n = read(out_fd, buf, sizeof(buf));
+            if (n > 0) {
+                forward_to_orig_stderr_nonblock(buf, (size_t)n);
+                size_t out_len = filter_attribute_graph_bytes(&stdout_filter, buf, (size_t)n, filtered);
+                if (out_len > 0U) {
+                    pthread_mutex_lock(&g_console_mutex);
+                    console_ring_append_bytes_locked(filtered, out_len);
+                    pthread_mutex_unlock(&g_console_mutex);
                 }
-                continue;
+            } else if (n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN)) {
+                atomic_store_explicit(&g_console_stdout_pipe_read_fd, -1, memory_order_release);
+                close(out_fd);
             }
-            if (ch == kAgPrefix[match_pos]) {
-                pending[match_pos++] = ch;
-                if (match_pos == kAgPrefixLen) {
-                    match_pos = 0U;
-                    dropping_line = true;
-                }
-                continue;
-            }
-            if (match_pos > 0U) {
-                memcpy(filtered + out_len, pending, match_pos);
-                out_len += match_pos;
-                match_pos = 0U;
-                if (ch == kAgPrefix[0]) {
-                    pending[match_pos++] = ch;
-                    continue;
-                }
-            }
-            filtered[out_len++] = ch;
-        }
-
-        if (out_len > 0U) {
-            pthread_mutex_lock(&g_console_mutex);
-            console_ring_append_bytes_locked(filtered, out_len);
-            pthread_mutex_unlock(&g_console_mutex);
         }
     }
     return NULL;
@@ -672,8 +764,15 @@ int hengelinux_start_console_capture(const char *log_file_path) {
         return 0;
     }
 
-    int fds[2] = {-1, -1};
-    if (pipe(fds) != 0) {
+    int out_fds[2] = {-1, -1};
+    int err_fds[2] = {-1, -1};
+    if (pipe(out_fds) != 0) {
+        pthread_mutex_unlock(&g_console_mutex);
+        return -1;
+    }
+    if (pipe(err_fds) != 0) {
+        close(out_fds[0]);
+        close(out_fds[1]);
         pthread_mutex_unlock(&g_console_mutex);
         return -1;
     }
@@ -690,31 +789,37 @@ int hengelinux_start_console_capture(const char *log_file_path) {
     }
     fflush(stdout);
     fflush(stderr);
-    if (dup2(fds[1], STDOUT_FILENO) < 0 || dup2(fds[1], STDERR_FILENO) < 0) {
+    if (dup2(out_fds[1], STDOUT_FILENO) < 0 || dup2(err_fds[1], STDERR_FILENO) < 0) {
         if (saved_err >= 0) {
             close(saved_err);
         }
-        close(fds[0]);
-        close(fds[1]);
+        close(out_fds[0]);
+        close(out_fds[1]);
+        close(err_fds[0]);
+        close(err_fds[1]);
         pthread_mutex_unlock(&g_console_mutex);
         return -1;
     }
-    close(fds[1]);
+    close(out_fds[1]);
+    close(err_fds[1]);
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    atomic_store_explicit(&g_console_pipe_read_fd, fds[0], memory_order_release);
+    atomic_store_explicit(&g_console_stdout_pipe_read_fd, out_fds[0], memory_order_release);
+    atomic_store_explicit(&g_console_stderr_pipe_read_fd, err_fds[0], memory_order_release);
     g_console_orig_stderr_fd = saved_err;
 
     pthread_t tid;
     if (pthread_create(&tid, NULL, console_capture_reader_thread, NULL) != 0) {
-        atomic_store_explicit(&g_console_pipe_read_fd, -1, memory_order_release);
+        atomic_store_explicit(&g_console_stdout_pipe_read_fd, -1, memory_order_release);
+        atomic_store_explicit(&g_console_stderr_pipe_read_fd, -1, memory_order_release);
         if (saved_err >= 0) {
             close(saved_err);
             g_console_orig_stderr_fd = -1;
         }
-        close(fds[0]);
+        close(out_fds[0]);
+        close(err_fds[0]);
         pthread_mutex_unlock(&g_console_mutex);
         return -1;
     }
@@ -732,9 +837,11 @@ void hengelinux_console_append_line(const char *line) {
     pthread_mutex_lock(&g_console_mutex);
     if (len > 0U) {
         console_ring_append_bytes_locked(line, len);
+        engine_ring_append_bytes_locked(line, len);
     }
     if (len == 0U || line[len - 1U] != '\n') {
         console_ring_append_bytes_locked("\n", 1U);
+        engine_ring_append_bytes_locked("\n", 1U);
     }
     pthread_mutex_unlock(&g_console_mutex);
 }
@@ -786,6 +893,8 @@ void hengelinux_clear_console_log(void) {
     pthread_mutex_lock(&g_console_mutex);
     g_console_head = 0U;
     g_console_len = 0U;
+    g_engine_head = 0U;
+    g_engine_len = 0U;
     if (g_console_log_fp != NULL) {
         fflush(g_console_log_fp);
         int fd = fileno(g_console_log_fp);
@@ -795,9 +904,36 @@ void hengelinux_clear_console_log(void) {
             (void)rc;
         }
     }
-    /* Sentinel +1ULL bump wakes SwiftUI log observers polling hengelinux_console_total_bytes(). */
+    /* Sentinel +1ULL bump wakes SwiftUI log observers polling total_bytes(). */
     atomic_fetch_add_explicit(&g_console_total_bytes, 1ULL, memory_order_release);
+    atomic_fetch_add_explicit(&g_engine_total_bytes, 1ULL, memory_order_release);
     pthread_mutex_unlock(&g_console_mutex);
+}
+
+uint64_t hengelinux_engine_log_total_bytes(void) {
+    return atomic_load_explicit(&g_engine_total_bytes, memory_order_acquire);
+}
+
+size_t hengelinux_copy_engine_log(char *out_buf, size_t out_cap) {
+    if (out_buf == NULL || out_cap == 0U) {
+        return 0U;
+    }
+    pthread_mutex_lock(&g_console_mutex);
+    size_t avail = g_engine_len;
+    size_t to_copy = (avail < (out_cap - 1U)) ? avail : (out_cap - 1U);
+    if (to_copy > 0U) {
+        size_t start = (g_engine_head + HENGE_ENGINE_RING_BYTES - to_copy) % HENGE_ENGINE_RING_BYTES;
+        if (start + to_copy <= HENGE_ENGINE_RING_BYTES) {
+            memcpy(out_buf, g_engine_ring + start, to_copy);
+        } else {
+            size_t first = HENGE_ENGINE_RING_BYTES - start;
+            memcpy(out_buf, g_engine_ring + start, first);
+            memcpy(out_buf + first, g_engine_ring, to_copy - first);
+        }
+    }
+    out_buf[to_copy] = '\0';
+    pthread_mutex_unlock(&g_console_mutex);
+    return to_copy;
 }
 
 #define HENGE_SERIAL_RING_BYTES 131072U

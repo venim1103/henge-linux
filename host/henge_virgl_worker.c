@@ -74,6 +74,9 @@ struct virgl_box {
 #ifndef GL_BGRA_EXT
 #define GL_BGRA_EXT 0x80E1
 #endif
+#ifndef GL_NUM_EXTENSIONS
+#define GL_NUM_EXTENSIONS 0x821D
+#endif
 #ifndef HENGE_GL_DEBUG_OUTPUT
 #define HENGE_GL_DEBUG_OUTPUT 0x92E0
 #endif
@@ -419,6 +422,44 @@ static void henge_angle_debug_cb(GLenum source,
             (message != NULL) ? message : "(null)");
 }
 
+static bool angle_ext_list_contains(const char *exts, const char *name) {
+    if (exts == NULL || name == NULL || name[0] == '\0') {
+        return false;
+    }
+    size_t nlen = strlen(name);
+    const char *p = exts;
+    while (*p != '\0') {
+        while (*p == ' ') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *end = p;
+        while (*end != '\0' && *end != ' ') {
+            end++;
+        }
+        if ((size_t)(end - p) == nlen && memcmp(p, name, nlen) == 0) {
+            return true;
+        }
+        p = end;
+    }
+    return false;
+}
+
+static bool angle_has_gl_extension(const char *exts_str, GLint num_exts, const char *name) {
+    if (exts_str != NULL) {
+        return angle_ext_list_contains(exts_str, name);
+    }
+    for (GLint i = 0; i < num_exts; i++) {
+        const char *e = (const char *)glGetStringi(GL_EXTENSIONS, (GLuint)i);
+        if (e != NULL && strcmp(e, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void angle_enable_debug_current(HengeVirglWorker *w) {
     if (w == NULL || w->gl_debug_msg_cb == NULL) {
         return;
@@ -619,12 +660,25 @@ static bool angle_init_metal_egl(HengeVirglWorker *w) {
     while (glGetError() != GL_NO_ERROR) {}
     glDeleteSamplers(1, &probe_sampler);
 
-    GLint max_vs_ubos = 0, max_fs_ubos = 0, max_ubo_sz = 0, max_samples = 0;
+    GLint max_vs_ubos = 0, max_fs_ubos = 0, max_ubo_sz = 0, max_samples = 0, num_exts = 0;
     glGetIntegerv(0x8A2B /* GL_MAX_VERTEX_UNIFORM_BLOCKS */, &max_vs_ubos);
     glGetIntegerv(0x8A2D /* GL_MAX_FRAGMENT_UNIFORM_BLOCKS */, &max_fs_ubos);
     glGetIntegerv(0x8A30 /* GL_MAX_UNIFORM_BLOCK_SIZE */, &max_ubo_sz);
     glGetIntegerv(0x8D57 /* GL_MAX_SAMPLES */, &max_samples);
+    glGetIntegerv(GL_NUM_EXTENSIONS, &num_exts);
+    const char *gl_exts = (const char *)glGetString(GL_EXTENSIONS);
     while (glGetError() != GL_NO_ERROR) {}
+
+    bool has_srgb_ctrl = angle_has_gl_extension(gl_exts, num_exts, "GL_EXT_sRGB_write_control");
+    bool has_tbo = angle_has_gl_extension(gl_exts, num_exts, "GL_EXT_texture_buffer") ||
+                   angle_has_gl_extension(gl_exts, num_exts, "GL_OES_texture_buffer");
+    bool has_cond_rend = angle_has_gl_extension(gl_exts, num_exts, "GL_NV_conditional_render");
+    bool has_rgtc = angle_has_gl_extension(gl_exts, num_exts, "GL_EXT_texture_compression_rgtc");
+    bool has_draw_idx = angle_has_gl_extension(gl_exts, num_exts, "GL_EXT_draw_buffers_indexed") ||
+                        angle_has_gl_extension(gl_exts, num_exts, "GL_OES_draw_buffers_indexed");
+    bool has_dual_src = angle_has_gl_extension(gl_exts, num_exts, "GL_EXT_blend_func_extended");
+    bool has_msaa_tex = angle_has_gl_extension(gl_exts, num_exts, "GL_ANGLE_texture_multisample");
+    bool has_cb_float = angle_has_gl_extension(gl_exts, num_exts, "GL_EXT_color_buffer_float");
 
     const char *gl_ven = (const char *)glGetString(GL_VENDOR);
     const char *gl_ver = (const char *)glGetString(GL_VERSION);
@@ -634,6 +688,10 @@ static bool angle_init_metal_egl(HengeVirglWorker *w) {
             w->egl_supports_border_clamp ? 1 : 0, w->egl_supports_mirror_clamp ? 1 : 0,
             (int)max_vs_ubos, (int)max_fs_ubos, (int)max_ubo_sz, (int)max_samples,
             (w->gl_debug_msg_cb != NULL) ? 1 : 0);
+    fprintf(stderr, "virgl-worker: ANGLE exts (n=%d): srgb_ctrl=%d cond_rend=%d tbo=%d rgtc=%d draw_idx=%d dual_src=%d msaa_tex=%d cb_float=%d\n",
+            (int)num_exts, has_srgb_ctrl ? 1 : 0, has_cond_rend ? 1 : 0, has_tbo ? 1 : 0,
+            has_rgtc ? 1 : 0, has_draw_idx ? 1 : 0, has_dual_src ? 1 : 0,
+            has_msaa_tex ? 1 : 0, has_cb_float ? 1 : 0);
     return true;
 }
 
@@ -1106,10 +1164,11 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                             uint32_t new_dual = read_le32(heap_resp + 24U + 276U);
                             uint32_t max_rt = read_le32(heap_resp + 24U + 280U);
                             uint32_t max_smp = read_le32(heap_resp + 24U + 284U);
+                            uint32_t max_tbo = read_le32(heap_resp + 24U + 292U);
                             uint32_t new_ubos = read_le32(heap_resp + 24U + 296U);
-                            fprintf(stderr, "virgl-worker: capset=%u size=%u mod=%d glsl=%u bset=0x%08x rt=%u smp=%u so=%u dual=%u->%u ubos=%u->%u\n",
+                            fprintf(stderr, "virgl-worker: capset=%u size=%u mod=%d glsl=%u bset=0x%08x rt=%u smp=%u so=%u tbo=%u dual=%u->%u ubos=%u->%u\n",
                                     capset_id, max_size, caps_mod ? 1 : 0, glsl_lvl, bset,
-                                    max_rt, max_smp, max_so, orig_dual, new_dual, orig_ubos, new_ubos);
+                                    max_rt, max_smp, max_so, max_tbo, orig_dual, new_dual, orig_ubos, new_ubos);
                         }
 #endif
                     }

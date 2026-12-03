@@ -91,6 +91,14 @@ size_t hengelinux_copy_console_log(char *out_buf, size_t out_cap);
 void hengelinux_clear_console_log(void);
 
 /*
+ * Dedicated host engine diagnostic ring buffer (64 KiB, capturing stderr and
+ * hengelinux_console_append_line() entries) isolated from high-volume guest
+ * PL011 stdout output so startup VirGL/ANGLE diagnostics are never evicted.
+ */
+uint64_t hengelinux_engine_log_total_bytes(void);
+size_t hengelinux_copy_engine_log(char *out_buf, size_t out_cap);
+
+/*
  * Dedicated pure guest PL011 UART (ttyAMA0) byte stream ring (128 KiB),
  * separate from host stdout/stderr diagnostic logs, supporting incremental
  * cursor-based reads for the interactive VT100/ANSI terminal emulator.

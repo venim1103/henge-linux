@@ -26,11 +26,13 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, readonly, copy) NSString *statusText;
 @property (nonatomic, readonly) uint64_t framesPresented;
 @property (nonatomic, readonly) uint64_t consoleTotalBytes;
+@property (nonatomic, readonly) uint64_t engineLogTotalBytes;
 @property (nonatomic, readonly) uint64_t serialTotalBytes;
 @property (nonatomic, readonly, copy) NSString *bootLogFilePath;
 
 /// Read or clear captured PL011 serial (`ttyAMA0`) + HengeVM engine diagnostic logs.
 - (NSString *)copyConsoleLog;
+- (NSString *)copyEngineLog;
 - (NSString *)copySavedBootLogTail;
 - (void)clearConsoleLog;
 - (NSString *)diagnosticSnapshot;

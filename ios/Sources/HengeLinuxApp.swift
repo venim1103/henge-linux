@@ -2002,28 +2002,24 @@ struct DebugConsoleSheetView: View {
     private func refreshLogs(force: Bool) {
         let bridge = HengeVMBridge.shared
         telemetryText = bridge.diagnosticSnapshot()
-        let currentBytes = bridge.consoleTotalBytes
+        let currentBytes = (filter == .engine) ? bridge.engineLogTotalBytes : bridge.consoleTotalBytes
         guard force || currentBytes != lastObservedBytes else {
             return
         }
         lastObservedBytes = currentBytes
-        let raw = (filter == .saved) ? bridge.copySavedBootLogTail() : bridge.copyConsoleLog()
+        let raw: String
+        switch filter {
+        case .saved:
+            raw = bridge.copySavedBootLogTail()
+        case .engine:
+            raw = bridge.copyEngineLog()
+        case .all, .serial:
+            raw = bridge.copyConsoleLog()
+        }
         let cleaned = showRawEscapeCodes ? raw : Self.sanitizeTerminalOutput(raw)
         switch filter {
-        case .all, .saved:
+        case .all, .saved, .engine:
             logText = cleaned
-        case .engine:
-            logText = cleaned
-                .split(separator: "\n", omittingEmptySubsequences: false)
-                .filter { line in
-                    line.hasPrefix("[bridge]") ||
-                    line.hasPrefix("winvm:") ||
-                    line.hasPrefix("hengevm:") ||
-                    line.hasPrefix("virgl-worker:") ||
-                    line.contains("vrend") ||
-                    line.contains("ANGLE")
-                }
-                .joined(separator: "\n")
         case .serial:
             logText = cleaned
                 .split(separator: "\n", omittingEmptySubsequences: false)

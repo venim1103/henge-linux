@@ -614,6 +614,29 @@ static void test_console_log_capture(void) {
     HENGE_CHECK(strstr(post_buf, "[test] post-burst sentinel") != NULL);
     HENGE_CHECK(strstr(post_buf, "AttributeGraph") == NULL);
 
+    /* Dedicated Engine ring buffer must retain stderr/bridge lines even after >64 KiB of stdout serial flood. */
+    for (int i = 0; i < 1200; ++i) {
+        printf("[   %02d.000000] systemd[1]: guest ttyAMA0 stdout boot burst padding line %04d\n", i % 99, i);
+    }
+    fflush(stdout);
+    for (int wait_i = 0; wait_i < 25; ++wait_i) {
+        char out_tail[2048] = {0};
+        (void)hengelinux_copy_console_log(out_tail, sizeof(out_tail));
+        if (strstr(out_tail, "padding line 1199") != NULL) {
+            break;
+        }
+        nanosleep(&ts, NULL);
+    }
+    HENGE_CHECK(hengelinux_engine_log_total_bytes() > 0ULL);
+    char eng_buf[4096] = {0};
+    size_t eng_n = hengelinux_copy_engine_log(eng_buf, sizeof(eng_buf));
+    HENGE_CHECK(eng_n > 0U);
+    HENGE_CHECK(strstr(eng_buf, "[test] console marker line 1") != NULL);
+    HENGE_CHECK(strstr(eng_buf, "[test] stderr serial line 2") != NULL);
+    HENGE_CHECK(strstr(eng_buf, "[test] post-burst sentinel") != NULL);
+    HENGE_CHECK(strstr(eng_buf, "AttributeGraph") == NULL);
+    HENGE_CHECK(strstr(eng_buf, "guest ttyAMA0 stdout boot burst") == NULL);
+
     hengelinux_reset_guest_hid_bridge_ready();
     HENGE_CHECK(!hengelinux_is_guest_hid_bridge_ready());
     HENGE_CHECK(!hengelinux_is_guest_hid_bridge_v2());
