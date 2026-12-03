@@ -330,6 +330,7 @@ void henge_gpu_swapchain_clear_front(HengeGpuSwapchain *sc) {
     }
     pthread_mutex_lock(&sc->mu);
     sc->has_front = false;
+    sc->front_idx = 0U;
     pthread_mutex_unlock(&sc->mu);
 }
 

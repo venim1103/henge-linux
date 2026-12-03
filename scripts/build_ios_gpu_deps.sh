@@ -61,7 +61,9 @@ if [ -s "$GPU_DEPS/lib/libvirglrenderer.a" ] && [ -s "$GPU_DEPS/include/virglren
 fi
 
 MVK_FW_DIR="$GPU_DEPS/frameworks/MoltenVK.framework"
-MVK_STAMP_EXPECTED="moltenvk-${MOLTENVK_VER}-ios-arm64-dynamic-v1"
+MVK_SOURCE_ID="${MOLTENVK_XCFRAMEWORK:-${MOLTENVK_TAR_URL:-$MOLTENVK_DEFAULT_URL}}"
+MVK_SOURCE_HASH="$(printf '%s' "$MVK_SOURCE_ID" | shasum -a 256 | awk '{print $1}' | cut -c1-12)"
+MVK_STAMP_EXPECTED="moltenvk-${MOLTENVK_VER}-ios-arm64-dynamic-v1-${MVK_SOURCE_HASH}"
 MVK_STAMP_FILE="$GPU_DEPS/.moltenvk-build-stamp"
 mvk_up_to_date=0
 if [ -s "$MVK_FW_DIR/MoltenVK" ] && [ -s "$MVK_STAMP_FILE" ] && \
@@ -437,14 +439,14 @@ if [ "$mvk_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
         echo "[gpu-deps] ERROR: could not locate dynamic ios-arm64 MoltenVK.framework slice!" >&2
         exit 1
     fi
-    if ! otool -hv "$MVK_SLICE/MoltenVK" | grep -q "DYLIB"; then
-        echo "[gpu-deps] ERROR: MoltenVK slice is not a dynamic framework (MH_DYLIB): $MVK_SLICE" >&2
-        otool -hv "$MVK_SLICE/MoltenVK" >&2
+    if ! otool -arch arm64 -hv "$MVK_SLICE/MoltenVK" | grep -q "DYLIB"; then
+        echo "[gpu-deps] ERROR: MoltenVK arm64 slice is not a dynamic framework (MH_DYLIB): $MVK_SLICE" >&2
+        otool -arch arm64 -hv "$MVK_SLICE/MoltenVK" >&2
         exit 1
     fi
-    if ! otool -l "$MVK_SLICE/MoltenVK" | grep -A 3 "LC_BUILD_VERSION" | grep -Eq "platform (2|IOS)"; then
-        echo "[gpu-deps] ERROR: MoltenVK slice does not target iPhoneOS (platform 2 / IOS): $MVK_SLICE" >&2
-        otool -l "$MVK_SLICE/MoltenVK" | grep -A 4 "LC_BUILD_VERSION" >&2
+    if ! otool -arch arm64 -l "$MVK_SLICE/MoltenVK" | grep -A 3 "LC_BUILD_VERSION" | grep -Eq "platform (2|IOS)"; then
+        echo "[gpu-deps] ERROR: MoltenVK arm64 slice does not target iPhoneOS (platform 2 / IOS): $MVK_SLICE" >&2
+        otool -arch arm64 -l "$MVK_SLICE/MoltenVK" | grep -A 4 "LC_BUILD_VERSION" >&2
         exit 1
     fi
     mkdir -p "$GPU_DEPS/frameworks"
