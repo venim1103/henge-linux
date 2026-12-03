@@ -1620,8 +1620,8 @@ static void vgpu_sync_scanout0(HvVirtioGpuPci *g, int force_full) {
     hengelinux_render_lock();
     if (g->worker != NULL) {
         HengeGpuSwapchainSlot sc_slot;
-        if (henge_virgl_worker_get_front_surface(g->worker, 0u, &sc_slot) == 0 &&
-            sc_slot.mtl_texture != NULL && sc_slot.width > 0u && sc_slot.height > 0u) {
+        bool has_front = (henge_virgl_worker_get_front_surface(g->worker, 0u, &sc_slot) == 0);
+        if (has_front && sc_slot.mtl_texture != NULL && sc_slot.width > 0u && sc_slot.height > 0u) {
             hv_fb_display_set_metal_texture(g->fb, sc_slot.mtl_texture, sc_slot.width, sc_slot.height,
                                             sc_slot.shared_event, sc_slot.signal_value, sc_slot.is_srgb ? 1 : 0);
             hv_fb_display_set_iosurface(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
@@ -1629,8 +1629,7 @@ static void vgpu_sync_scanout0(HvVirtioGpuPci *g, int force_full) {
             wake = 1;
         } else {
             hv_fb_display_set_metal_texture(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
-            if (henge_virgl_worker_get_front_surface(g->worker, 0u, &sc_slot) == 0 &&
-                sc_slot.iosurface != NULL && sc_slot.width > 0u && sc_slot.height > 0u) {
+            if (has_front && sc_slot.iosurface != NULL && sc_slot.width > 0u && sc_slot.height > 0u) {
                 hv_fb_display_set_iosurface(g->fb, sc_slot.iosurface, sc_slot.width, sc_slot.height,
                                             sc_slot.shared_event, sc_slot.signal_value, sc_slot.is_srgb ? 1 : 0);
                 has_iosurface = 1;
@@ -1726,9 +1725,7 @@ static void vgpu_reset(HvVirtio *v) {
         henge_hostmem_clear(&v->m->hostmem);
         hv_machine_hostmem_shootdown(v->m);
     }
-    if (g->worker) {
-        (void)henge_virgl_worker_enqueue_reset(g->worker, next_gen);
-    }
+    /* Synchronously detach display host/texture pointers BEFORE worker reset unmaps blobs. */
     hengelinux_render_lock();
     if (g->fb) {
         hv_fb_display_set_host_buffer(g->fb, NULL, 0u, 0u, 0u, 0u);
@@ -1738,6 +1735,9 @@ static void vgpu_reset(HvVirtio *v) {
     }
     henge_virtio_gpu_reset(g->gpu);
     hengelinux_render_unlock();
+    if (g->worker) {
+        (void)henge_virgl_worker_enqueue_reset(g->worker, next_gen);
+    }
     uint32_t zero_ev = 0u;
     memcpy(v->config, &zero_ev, 4);
 }
@@ -2255,6 +2255,15 @@ void hv_winvirt_destroy(HvWinVirt *b) {
     if (!b) return;
     if (b->vgpu) {
         atomic_store_explicit(&b->vgpu->shutting_down, 1, memory_order_release);
+        /* Synchronously detach Metal display pointers BEFORE virgl_worker_destroy unmaps blobs. */
+        hengelinux_render_lock();
+        if (b->fb) {
+            hv_fb_display_set_host_buffer(b->fb, NULL, 0u, 0u, 0u, 0u);
+            hv_fb_display_set_metal_texture(b->fb, NULL, 0u, 0u, NULL, 0ull, 0);
+            hv_fb_display_set_iosurface(b->fb, NULL, 0u, 0u, NULL, 0ull, 0);
+            hv_fb_display_set_cursor(b->fb, NULL, 0u, 0u, 0u, 0, 0, 0, 0, 0, 0ull, 0ull);
+        }
+        hengelinux_render_unlock();
         if (b->m) {
             henge_hostmem_clear(&b->m->hostmem);
         }
@@ -2263,12 +2272,6 @@ void hv_winvirt_destroy(HvWinVirt *b) {
             b->vgpu->worker = NULL;
         }
         hengelinux_render_lock();
-        if (b->fb) {
-            hv_fb_display_set_host_buffer(b->fb, NULL, 0u, 0u, 0u, 0u);
-            hv_fb_display_set_metal_texture(b->fb, NULL, 0u, 0u, NULL, 0ull, 0);
-            hv_fb_display_set_iosurface(b->fb, NULL, 0u, 0u, NULL, 0ull, 0);
-            hv_fb_display_set_cursor(b->fb, NULL, 0u, 0u, 0u, 0, 0, 0, 0, 0, 0ull, 0ull);
-        }
         henge_virtio_gpu_destroy(b->vgpu->gpu);
         free(b->vgpu);
         b->vgpu = NULL;

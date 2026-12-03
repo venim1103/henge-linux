@@ -543,6 +543,7 @@ def patch_virgl(virgl_root: Path) -> None:
                 "#endif\n"
             ) + vtxt
             vtxt = vtxt.replace('"libvulkan.so.1"', '"@rpath/MoltenVK.framework/MoltenVK"')
+            vtxt = vtxt.replace('"libvulkan.so"', '"Frameworks/MoltenVK.framework/MoltenVK"')
             vtxt = vtxt.replace('"libvulkan.1.dylib"', '"@rpath/MoltenVK.framework/MoltenVK"')
             vtxt = re.sub(
                 r'dlsym\s*\([^,]+,\s*"vkGetInstanceProcAddr"\s*\)',
@@ -599,26 +600,62 @@ def patch_virgl(virgl_root: Path) -> None:
             vkr_file.write_text(vtxt, encoding="utf-8")
             print(f"[gpu-patch] {vkr_file}: added Darwin clock_nanosleep() shim")
 
-    # 8. Darwin/iOS socket flag fallbacks for src/proxy/proxy_socket.c:
-    #    virglrenderer 1.2.0 compiles src/proxy/ into libvirgl.a when Venus is enabled
-    #    even though iOS runs Venus strictly in-process without VIRGL_RENDERER_RENDER_SERVER.
+    # 8. Darwin/iOS MSG_CMSG_CLOEXEC emulation for src/proxy/proxy_socket.c:
+    #    virglrenderer 1.2.0 compiles src/proxy/ into libvirgl.a when Venus is enabled.
+    #    Darwin lacks Linux MSG_CMSG_CLOEXEC; intercept recvmsg() and apply FD_CLOEXEC
+    #    via fcntl() on all received SCM_RIGHTS file descriptors instead of silently
+    #    disabling close-on-exec semantics.
     for proxy_file in virgl_root.rglob("proxy_socket.c"):
         ptxt = proxy_file.read_text(encoding="utf-8")
-        if "HENGE_DARWIN_SOCK_CLOEXEC" in ptxt:
+        if "HENGE_DARWIN_MSG_CMSG_CLOEXEC" in ptxt:
             continue
         shim = (
-            "/* HENGE_DARWIN_SOCK_CLOEXEC: Darwin lacks Linux MSG_CMSG_CLOEXEC / SOCK_CLOEXEC */\n"
+            "/* HENGE_DARWIN_MSG_CMSG_CLOEXEC: emulate Linux MSG_CMSG_CLOEXEC via FD_CLOEXEC */\n"
             "#if defined(__APPLE__)\n"
+            "#include <fcntl.h>\n"
+            "#include <string.h>\n"
             "#ifndef MSG_CMSG_CLOEXEC\n"
-            "#define MSG_CMSG_CLOEXEC 0\n"
-            "#endif\n"
-            "#ifndef SOCK_CLOEXEC\n"
-            "#define SOCK_CLOEXEC 0\n"
+            "#define HENGE_DARWIN_MSG_CMSG_CLOEXEC 0x40000000\n"
+            "#define MSG_CMSG_CLOEXEC HENGE_DARWIN_MSG_CMSG_CLOEXEC\n"
+            "static inline ssize_t henge_darwin_recvmsg_cloexec(int fd,\n"
+            "                                                   struct msghdr *msg,\n"
+            "                                                   int flags)\n"
+            "{\n"
+            "    const int want_cloexec = (flags & HENGE_DARWIN_MSG_CMSG_CLOEXEC) != 0;\n"
+            "    const ssize_t s = recvmsg(fd, msg, flags & ~HENGE_DARWIN_MSG_CMSG_CLOEXEC);\n"
+            "    if (s >= 0 && want_cloexec && msg != NULL && msg->msg_controllen > 0) {\n"
+            "        for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(msg);\n"
+            "             cmsg != NULL;\n"
+            "             cmsg = CMSG_NXTHDR(msg, cmsg)) {\n"
+            "            if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&\n"
+            "                cmsg->cmsg_len >= (socklen_t)CMSG_LEN(0)) {\n"
+            "                const size_t n_fds = (size_t)(cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);\n"
+            "                const unsigned char *data = (const unsigned char *)CMSG_DATA(cmsg);\n"
+            "                for (size_t i = 0; i < n_fds; i++) {\n"
+            "                    int rfd = -1;\n"
+            "                    memcpy(&rfd, data + i * sizeof(int), sizeof(int));\n"
+            "                    if (rfd >= 0) {\n"
+            "                        (void)fcntl(rfd, F_SETFD, FD_CLOEXEC);\n"
+            "                    }\n"
+            "                }\n"
+            "            }\n"
+            "        }\n"
+            "    }\n"
+            "    return s;\n"
+            "}\n"
+            "#define recvmsg(fd, msg, flags) henge_darwin_recvmsg_cloexec((fd), (msg), (flags))\n"
             "#endif\n"
             "#endif\n\n"
         )
-        proxy_file.write_text(shim + ptxt, encoding="utf-8")
-        print(f"[gpu-patch] {proxy_file}: added Darwin MSG_CMSG_CLOEXEC / SOCK_CLOEXEC fallbacks")
+        insert_pos = ptxt.rfind("#include ")
+        if insert_pos != -1:
+            line_end = ptxt.find("\n", insert_pos)
+            if line_end != -1:
+                ptxt = ptxt[: line_end + 1] + "\n" + shim + ptxt[line_end + 1 :]
+        else:
+            ptxt = shim + ptxt
+        proxy_file.write_text(ptxt, encoding="utf-8")
+        print(f"[gpu-patch] {proxy_file}: added Darwin MSG_CMSG_CLOEXEC -> FD_CLOEXEC recvmsg shim")
 
 
 def main() -> int:

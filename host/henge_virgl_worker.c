@@ -1072,7 +1072,7 @@ static void complete_or_fence_cmd(HengeVirglWorker *w,
 }
 
 static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
-    uint8_t stack_resp[24];
+    uint8_t stack_resp[32];
     uint8_t *heap_resp = NULL;
     const uint8_t *resp_ptr = stack_resp;
     size_t resp_len = 24U;
@@ -1465,14 +1465,24 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                                 cur_st.resource_id == res_id);
             if (was_mapped) {
                 (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, NULL, 0ULL);
-                if (was_scanout0 && w->on_display_event != NULL) {
-                    /* Synchronously clear HvFbDisplay's cached vgpu_host pointer BEFORE unmap. */
+            }
+            if (was_scanout0) {
+                /* Detach scanout0 and synchronously clear HvFbDisplay's cached pointer BEFORE
+                 * freeing 2D pixels or unmapping blob memory in virglrenderer. */
+                (void)henge_virtio_gpu_set_scanout_rect(w->gpu, 0U, 0U, 0U, 0U, 0U, 0U);
+                if (w->on_display_event != NULL) {
                     w->on_display_event(w->callback_opaque, 0U, false, true);
                 }
-                if (w->on_hostmem_unmap != NULL) {
-                    /* Execute 3-step cross-vCPU TLB shootdown BEFORE virglrenderer frees host memory. */
-                    (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
+            }
+            if (was_cursor0) {
+                henge_virtio_gpu_update_cursor(w->gpu, 0U, 0U, 0U, 0U, 0U, 0U, false);
+                if (w->on_display_event != NULL) {
+                    w->on_display_event(w->callback_opaque, 0U, true, false);
                 }
+            }
+            if (was_mapped && w->on_hostmem_unmap != NULL) {
+                /* Execute 3-step cross-vCPU TLB shootdown BEFORE virglrenderer frees host memory. */
+                (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
             }
             resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
                 w->gpu, node->cmd_type, node->ctx_id, res_id, 0U, 0U, 0U, 0U, NULL, 0U);
@@ -1490,12 +1500,6 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 virgl_renderer_resource_unref(res_id);
             }
 #endif
-            if (was_scanout0 && w->on_display_event != NULL) {
-                w->on_display_event(w->callback_opaque, 0U, false, true);
-            }
-            if (was_cursor0 && w->on_display_event != NULL) {
-                w->on_display_event(w->callback_opaque, 0U, true, false);
-            }
             write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
             break;
         }
@@ -1597,61 +1601,38 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 uint32_t map_info = HENGE_VIRTIO_GPU_MAP_CACHE_CACHED;
                 resp_type = (uint32_t)henge_virtio_gpu_map_blob(w->gpu, res_id, shm_off, &map_info);
                 if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO) {
+                    /* Note: w->virgl_initialized covers libvirglrenderer initialization in ALL
+                     * 3D modes — VirGL, Hybrid, and Venus-only (VIRGL_RENDERER_NO_VIRGL) — because
+                     * libvirglrenderer owns virgl_renderer_resource_map() for both VirGL and Venus.
+                     * Without an active libvirglrenderer runtime, MAP_BLOB has no host mapping to
+                     * expose and must roll back cleanly rather than returning OK with host_ptr=NULL. */
+#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
                     void *host_ptr = NULL;
                     uint64_t map_size = 0ULL;
-                    (void)henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, &map_size);
-#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
-                    if (w->virgl_initialized) {
-                        if (virgl_renderer_resource_map(res_id, &host_ptr, &map_size) != 0 ||
-                            host_ptr == NULL || map_size == 0ULL) {
-                            (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
-                            resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
-                        }
-                    } else {
+                    if (!w->virgl_initialized ||
+                        virgl_renderer_resource_map(res_id, &host_ptr, &map_size) != 0 ||
+                        host_ptr == NULL || map_size == 0ULL) {
                         (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
                         resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+                    } else if (w->on_hostmem_map != NULL &&
+                               w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U) != 0) {
+                        (void)virgl_renderer_resource_unmap(res_id);
+                        (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
+                        resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                    } else {
+                        (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, host_ptr, map_size);
                     }
 #else
                     (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
                     resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
 #endif
-                    if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO &&
-                        host_ptr != NULL && map_size > 0ULL) {
-                        if (w->on_hostmem_map != NULL &&
-                            w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U) != 0) {
-#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
-                            if (w->virgl_initialized) {
-                                (void)virgl_renderer_resource_unmap(res_id);
-                            }
-#endif
-                            (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
-                            resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
-                        } else {
-                            (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, host_ptr, map_size);
-                        }
-                    }
                 }
                 if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO) {
-                    heap_resp = calloc(1U, 24U + 8U);
-                    if (heap_resp != NULL) {
-                        write_ctrl_hdr(heap_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
-                        memcpy(heap_resp + 24U, &map_info, 4U);
-                        resp_ptr = heap_resp;
-                        resp_len = 24U + 8U;
-                    } else {
-                        (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, NULL, 0ULL);
-                        if (w->on_hostmem_unmap != NULL) {
-                            (void)w->on_hostmem_unmap(w->callback_opaque, res_id);
-                        }
-#if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
-                        if (w->virgl_initialized) {
-                            (void)virgl_renderer_resource_unmap(res_id);
-                        }
-#endif
-                        (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
-                        resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
-                        write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
-                    }
+                    memset(stack_resp, 0, sizeof(stack_resp));
+                    write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
+                    memcpy(stack_resp + 24U, &map_info, 4U);
+                    resp_ptr = stack_resp;
+                    resp_len = 24U + 8U;
                 } else {
                     write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
                 }
@@ -1967,7 +1948,7 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                     w->gpu, scanout_id, res_id, rx, ry, rw, rh);
                 if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
                     scanout_id < HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
-                    if (w->virgl_initialized && res_id != 0U && rw > 0U && rh > 0U &&
+                    if (w->virgl_initialized && w->enable_virgl && res_id != 0U && rw > 0U && rh > 0U &&
                         w->swapchains[scanout_id] != NULL) {
 #if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_ANGLE_EGL
                         bool dims_changed = false;
@@ -2024,28 +2005,30 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                         w->flushes_3d++;
                         pthread_mutex_unlock(&w->mu);
                         henge_gpu_telemetry_inc_3d_flushes();
-                        for (uint32_t s = 0U; s < HENGE_VIRTIO_GPU_MAX_SCANOUTS; s++) {
-                            if (res_id == henge_virtio_gpu_scanout_resource(w->gpu, s) &&
-                                w->swapchains[s] != NULL &&
-                                !henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, NULL)) {
-                                uint32_t slot_idx = 0U;
-                                HengeGpuSwapchainSlot slot;
-                                if (henge_gpu_swapchain_acquire_back(w->swapchains[s], &slot_idx, &slot) == 0) {
-                                    void *shared_ev = NULL;
-                                    uint64_t sig = 0ULL;
+                        if (w->enable_virgl) {
+                            for (uint32_t s = 0U; s < HENGE_VIRTIO_GPU_MAX_SCANOUTS; s++) {
+                                if (res_id == henge_virtio_gpu_scanout_resource(w->gpu, s) &&
+                                    w->swapchains[s] != NULL &&
+                                    !henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, NULL)) {
+                                    uint32_t slot_idx = 0U;
+                                    HengeGpuSwapchainSlot slot;
+                                    if (henge_gpu_swapchain_acquire_back(w->swapchains[s], &slot_idx, &slot) == 0) {
+                                        void *shared_ev = NULL;
+                                        uint64_t sig = 0ULL;
 #if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_ANGLE_EGL
-                                    if (angle_blit_scanout_to_iosurface(w, s, slot_idx, res_id, &slot, &shared_ev, &sig)) {
-                                        if (w->logged_blit == 0U) {
-                                            w->logged_blit = 1U;
-                                            fprintf(stderr, "virgl-worker: first 3D IOSurface blit succeeded (scanout=%u res=%u %ux%u)\n",
-                                                    s, res_id, slot.width, slot.height);
+                                        if (angle_blit_scanout_to_iosurface(w, s, slot_idx, res_id, &slot, &shared_ev, &sig)) {
+                                            if (w->logged_blit == 0U) {
+                                                w->logged_blit = 1U;
+                                                fprintf(stderr, "virgl-worker: first 3D IOSurface blit succeeded (scanout=%u res=%u %ux%u)\n",
+                                                        s, res_id, slot.width, slot.height);
+                                            }
+                                            (void)henge_gpu_swapchain_publish(w->swapchains[s], slot_idx, shared_ev, sig, slot.is_srgb);
                                         }
-                                        (void)henge_gpu_swapchain_publish(w->swapchains[s], slot_idx, shared_ev, sig, slot.is_srgb);
-                                    }
 #else
-                                    sig = ++w->swapchain_signal_seq;
-                                    (void)henge_gpu_swapchain_publish(w->swapchains[s], slot_idx, shared_ev, sig, slot.is_srgb);
+                                        sig = ++w->swapchain_signal_seq;
+                                        (void)henge_gpu_swapchain_publish(w->swapchains[s], slot_idx, shared_ev, sig, slot.is_srgb);
 #endif
+                                    }
                                 }
                             }
                         }
@@ -2090,7 +2073,7 @@ static void *virgl_worker_thread_main(void *arg) {
 
         /* Keep all virglrenderer + ANGLE Metal GL calls strictly single-threaded on virgl_thread
          * (VIRGL_RENDERER_THREAD_SYNC spawns a second thread that collides on EGLSurface). */
-        int flags = VIRGL_RENDERER_USE_GLES;
+        int flags = w->enable_virgl ? VIRGL_RENDERER_USE_GLES : 0;
         bool try_venus = false;
 #if HENGE_WORKER_HAS_VENUS
         if (w->enable_venus && henge_venus_has_vulkan_runtime()) {
@@ -2106,48 +2089,51 @@ static void *virgl_worker_thread_main(void *arg) {
                     w->enable_virgl ? "VirGL 3D" : "2D KMS");
         }
 #endif
+        if (w->enable_virgl || try_venus) {
 #if HENGE_WORKER_HAS_ANGLE_EGL
-        bool egl_ok = w->enable_virgl ? angle_init_metal_egl(w) : true;
-        if (egl_ok && w->enable_virgl) {
-            w->virgl_cbs.create_gl_context = virgl_cb_create_gl_context;
-            w->virgl_cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
-            w->virgl_cbs.make_current = virgl_cb_make_current;
-        }
-        int init_rc = egl_ok ? virgl_renderer_init(w, flags, &w->virgl_cbs) : -1;
-#if HENGE_WORKER_HAS_VENUS
-        if (init_rc != 0 && try_venus && w->enable_virgl && egl_ok) {
-            fprintf(stderr, "virgl-worker: Venus init failed (rc=%d); retrying VirGL 3D without Venus\n", init_rc);
-            try_venus = false;
-            flags &= ~VIRGL_RENDERER_VENUS;
-            init_rc = virgl_renderer_init(w, flags, &w->virgl_cbs);
-        }
-#endif
-        if (init_rc == 0) {
-            virgl_ok = true;
-            venus_ok = try_venus;
-            /* Arm GL_KHR_debug only after startup format/sampler probes complete so
-             * ANGLE's per-context validation message budget is reserved for runtime errors. */
-            if (w->enable_virgl) {
-                w->egl_debug_armed = true;
-                w->logged_gl_debug = 0U;
-                angle_enable_debug_current(w);
+            bool egl_ok = w->enable_virgl ? angle_init_metal_egl(w) : true;
+            if (egl_ok && w->enable_virgl) {
+                w->virgl_cbs.create_gl_context = virgl_cb_create_gl_context;
+                w->virgl_cbs.destroy_gl_context = virgl_cb_destroy_gl_context;
+                w->virgl_cbs.make_current = virgl_cb_make_current;
             }
-            fprintf(stderr, "virgl-worker: initialized libvirglrenderer + ANGLE Metal on virgl_thread (flags=0x%x, venus=%d, vram=%u MiB)\n",
-                    flags, venus_ok ? 1 : 0, w->vram_mib);
-        } else {
-            angle_teardown_metal_egl(w);
-            fprintf(stderr, "virgl-worker: ANGLE Metal / virgl_renderer_init failed; staying on 2D KMS fallback\n");
-        }
-#else
-        if (virgl_renderer_init(w, flags, &w->virgl_cbs) == 0) {
-            virgl_ok = true;
-            venus_ok = try_venus;
-            fprintf(stderr, "virgl-worker: initialized libvirglrenderer on dedicated virgl_thread (flags=0x%x, venus=%d, vram=%u MiB)\n",
-                    flags, venus_ok ? 1 : 0, w->vram_mib);
-        } else {
-            fprintf(stderr, "virgl-worker: virgl_renderer_init failed; staying on 2D KMS fallback\n");
-        }
+            int init_rc = egl_ok ? virgl_renderer_init(w, flags, &w->virgl_cbs) : -1;
+#if HENGE_WORKER_HAS_VENUS
+            if (init_rc != 0 && try_venus && w->enable_virgl && egl_ok) {
+                fprintf(stderr, "virgl-worker: Venus init failed (rc=%d); retrying VirGL 3D without Venus\n", init_rc);
+                try_venus = false;
+                flags &= ~VIRGL_RENDERER_VENUS;
+                init_rc = virgl_renderer_init(w, flags, &w->virgl_cbs);
+            }
 #endif
+            if (init_rc == 0) {
+                virgl_ok = true;
+                venus_ok = try_venus;
+                /* Arm GL_KHR_debug only after startup format/sampler probes complete so
+                 * ANGLE's per-context validation message budget is reserved for runtime errors. */
+                if (w->enable_virgl) {
+                    w->egl_debug_armed = true;
+                    w->logged_gl_debug = 0U;
+                    angle_enable_debug_current(w);
+                }
+                fprintf(stderr, "virgl-worker: initialized libvirglrenderer%s on virgl_thread (flags=0x%x, venus=%d, vram=%u MiB)\n",
+                        w->enable_virgl ? " + ANGLE Metal" : " (Venus-only)",
+                        flags, venus_ok ? 1 : 0, w->vram_mib);
+            } else {
+                angle_teardown_metal_egl(w);
+                fprintf(stderr, "virgl-worker: ANGLE Metal / virgl_renderer_init failed; staying on 2D KMS fallback\n");
+            }
+#else
+            if (virgl_renderer_init(w, flags, &w->virgl_cbs) == 0) {
+                virgl_ok = true;
+                venus_ok = try_venus;
+                fprintf(stderr, "virgl-worker: initialized libvirglrenderer on dedicated virgl_thread (flags=0x%x, venus=%d, vram=%u MiB)\n",
+                        flags, venus_ok ? 1 : 0, w->vram_mib);
+            } else {
+                fprintf(stderr, "virgl-worker: virgl_renderer_init failed; staying on 2D KMS fallback\n");
+            }
+#endif
+        }
     }
 #else
     bool virgl_ok = false;
@@ -2228,14 +2214,18 @@ static void *virgl_worker_thread_main(void *arg) {
 #if HENGE_WORKER_HAS_VIRGL
             if (w->virgl_initialized) {
                 virgl_renderer_poll();
-                virgl_renderer_force_ctx_0();
+                if (w->enable_virgl) {
+                    virgl_renderer_force_ctx_0();
+                }
             }
 #endif
         } else if (node->kind == HENGE_WORK_DRAIN) {
 #if HENGE_WORKER_HAS_VIRGL
             if (w->virgl_initialized) {
                 virgl_renderer_poll();
-                virgl_renderer_force_ctx_0();
+                if (w->enable_virgl) {
+                    virgl_renderer_force_ctx_0();
+                }
             }
 #endif
             pthread_mutex_lock(&w->mu);
@@ -2809,14 +2799,14 @@ static uint32_t             g_venus_active_submits = 0U;
 static atomic_uint_fast64_t g_venus_vram_cap_bytes = (512ULL * 1024ULL * 1024ULL);
 
 #define HENGE_VENUS_MAX_VK_DEVICES 16U
+#define HENGE_VENUS_DRAIN_STACK_SZ (2U * 1024U * 1024U)
 typedef int32_t (*HengeVkDeviceWaitIdleFn)(void *device);
 typedef struct {
     void                   *device;
     HengeVkDeviceWaitIdleFn wait_idle;
 } HengeTrackedVkDevice;
 
-static pthread_mutex_t      g_venus_dev_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t       g_venus_dev_cv = PTHREAD_COND_INITIALIZER;
+/* Protected by g_venus_pause_mu (no Vulkan calls are ever executed while holding the lock). */
 static HengeTrackedVkDevice g_venus_devices[HENGE_VENUS_MAX_VK_DEVICES];
 static uint32_t             g_venus_draining_devices = 0U;
 
@@ -2838,9 +2828,9 @@ static bool venus_deadline_expired(const struct timespec *deadline) {
 static void *venus_drain_thread_main(void *arg) {
     (void)arg;
     HengeTrackedVkDevice snap[HENGE_VENUS_MAX_VK_DEVICES];
-    pthread_mutex_lock(&g_venus_dev_mu);
+    pthread_mutex_lock(&g_venus_pause_mu);
     memcpy(snap, g_venus_devices, sizeof(snap));
-    pthread_mutex_unlock(&g_venus_dev_mu);
+    pthread_mutex_unlock(&g_venus_pause_mu);
 
     for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
         if (snap[i].device != NULL && snap[i].wait_idle != NULL) {
@@ -2848,12 +2838,12 @@ static void *venus_drain_thread_main(void *arg) {
         }
     }
 
-    pthread_mutex_lock(&g_venus_dev_mu);
+    pthread_mutex_lock(&g_venus_pause_mu);
     if (g_venus_draining_devices > 0U) {
         g_venus_draining_devices--;
     }
-    pthread_cond_broadcast(&g_venus_dev_cv);
-    pthread_mutex_unlock(&g_venus_dev_mu);
+    pthread_cond_broadcast(&g_venus_pause_cv);
+    pthread_mutex_unlock(&g_venus_pause_mu);
     return NULL;
 }
 
@@ -2865,15 +2855,17 @@ void henge_venus_gate_pause(uint32_t timeout_ms) {
     pthread_mutex_lock(&g_venus_pause_mu);
     atomic_store_explicit(&g_venus_paused, true, memory_order_release);
     while (g_venus_active_submits > 0U) {
-        if (timeout_ms == 0U ||
-            pthread_cond_timedwait(&g_venus_pause_cv, &g_venus_pause_mu, &deadline) == ETIMEDOUT) {
+        if (timeout_ms == 0U || venus_deadline_expired(&deadline)) {
+            break;
+        }
+        int wrc = pthread_cond_timedwait(&g_venus_pause_cv, &g_venus_pause_mu, &deadline);
+        if (wrc != 0 && wrc != EINTR) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_venus_pause_mu);
 
-    /* 2. Drain active VkDevices via vkDeviceWaitIdle() off the main thread, bounded by deadline. */
-    pthread_mutex_lock(&g_venus_dev_mu);
+    /* 2. Once all submits are quiesced, drain active VkDevices via vkDeviceWaitIdle() off the
+     *    lifecycle thread, strictly bounded by the remaining deadline budget. */
     bool has_devices = false;
     for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
         if (g_venus_devices[i].device != NULL && g_venus_devices[i].wait_idle != NULL) {
@@ -2881,24 +2873,30 @@ void henge_venus_gate_pause(uint32_t timeout_ms) {
             break;
         }
     }
-    if (has_devices && g_venus_draining_devices == 0U && timeout_ms > 0U && !venus_deadline_expired(&deadline)) {
+    if (g_venus_active_submits == 0U && has_devices && g_venus_draining_devices == 0U &&
+        timeout_ms > 0U && !venus_deadline_expired(&deadline)) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        (void)pthread_attr_setstacksize(&attr, HENGE_VENUS_DRAIN_STACK_SZ);
         g_venus_draining_devices++;
         pthread_t tid;
         if (pthread_create(&tid, &attr, venus_drain_thread_main, NULL) != 0) {
             g_venus_draining_devices--;
+            pthread_cond_broadcast(&g_venus_pause_cv);
         }
         pthread_attr_destroy(&attr);
     }
     while (g_venus_draining_devices > 0U) {
-        if (timeout_ms == 0U ||
-            pthread_cond_timedwait(&g_venus_dev_cv, &g_venus_dev_mu, &deadline) == ETIMEDOUT) {
+        if (timeout_ms == 0U || venus_deadline_expired(&deadline)) {
+            break;
+        }
+        int wrc = pthread_cond_timedwait(&g_venus_pause_cv, &g_venus_pause_mu, &deadline);
+        if (wrc != 0 && wrc != EINTR) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_venus_dev_mu);
+    pthread_mutex_unlock(&g_venus_pause_mu);
 }
 
 void henge_venus_gate_resume(void) {
@@ -2914,7 +2912,10 @@ bool henge_venus_gate_is_paused(void) {
 
 void henge_venus_gate_begin_submit(void) {
     pthread_mutex_lock(&g_venus_pause_mu);
-    while (atomic_load_explicit(&g_venus_paused, memory_order_acquire)) {
+    /* Wait while paused OR while an async vkDeviceWaitIdle() drain is still finishing so
+     * vkQueueSubmit* never races concurrently with vkDeviceWaitIdle(). */
+    while (atomic_load_explicit(&g_venus_paused, memory_order_acquire) ||
+           g_venus_draining_devices > 0U) {
         pthread_cond_wait(&g_venus_pause_cv, &g_venus_pause_mu);
     }
     g_venus_active_submits++;
@@ -2964,16 +2965,19 @@ typedef struct {
     uint64_t heapUsage[16];
 } HengeVkMemoryBudgetPropsExt;
 
-static pthread_once_t               g_mvk_once = PTHREAD_ONCE_INIT;
-static void                        *g_mvk_handle = NULL;
-static HengeVkGetInstanceProcAddrFn g_mvk_gipa = NULL;
-static HengeVkGetDeviceProcAddrFn   g_mvk_gdpa = NULL;
-static HengeVkCreateDeviceFn        g_mvk_create_dev = NULL;
-static HengeVkDestroyDeviceFn       g_mvk_destroy_dev = NULL;
-static HengeVkQueueSubmitFn         g_mvk_queue_submit = NULL;
-static HengeVkQueueSubmit2Fn        g_mvk_queue_submit2 = NULL;
-static HengeVkQueuePresentKhrFn     g_mvk_queue_present = NULL;
-static HengeVkGetPhysDevMemProps2Fn g_mvk_get_mem_props2 = NULL;
+static pthread_once_t                        g_mvk_once = PTHREAD_ONCE_INIT;
+static void                                 *g_mvk_handle = NULL;
+static _Atomic(HengeVkGetInstanceProcAddrFn) g_mvk_gipa = NULL;
+static _Atomic(HengeVkGetDeviceProcAddrFn)   g_mvk_gdpa = NULL;
+static _Atomic(HengeVkCreateDeviceFn)        g_mvk_create_dev = NULL;
+static _Atomic(HengeVkDestroyDeviceFn)       g_mvk_destroy_dev = NULL;
+static _Atomic(HengeVkDeviceWaitIdleFn)      g_mvk_dev_wait_idle = NULL;
+static _Atomic(HengeVkQueueSubmitFn)         g_mvk_queue_submit = NULL;
+static _Atomic(HengeVkQueueSubmit2Fn)        g_mvk_queue_submit2 = NULL;
+static _Atomic(HengeVkQueueSubmit2Fn)        g_mvk_queue_submit2_khr = NULL;
+static _Atomic(HengeVkQueuePresentKhrFn)     g_mvk_queue_present = NULL;
+static _Atomic(HengeVkGetPhysDevMemProps2Fn) g_mvk_get_mem_props2 = NULL;
+static _Atomic(HengeVkGetPhysDevMemProps2Fn) g_mvk_get_mem_props2_khr = NULL;
 
 static void henge_mvk_load_once(void) {
     /* Prevent cross-submission Metal command buffer coalescing on compute queues (~2 s iOS watchdog). */
@@ -2991,46 +2995,74 @@ static void henge_mvk_load_once(void) {
         }
     }
     if (g_mvk_handle != NULL) {
-        g_mvk_gipa = (HengeVkGetInstanceProcAddrFn)dlsym(g_mvk_handle, "vkGetInstanceProcAddr");
-        g_mvk_gdpa = (HengeVkGetDeviceProcAddrFn)dlsym(g_mvk_handle, "vkGetDeviceProcAddr");
-        /* Resolve exported Vulkan entry points directly via dlsym (passing instance=NULL to
-         * vkGetInstanceProcAddr is only valid for global commands in the Vulkan spec). */
-        g_mvk_create_dev = (HengeVkCreateDeviceFn)dlsym(g_mvk_handle, "vkCreateDevice");
-        g_mvk_destroy_dev = (HengeVkDestroyDeviceFn)dlsym(g_mvk_handle, "vkDestroyDevice");
-        g_mvk_queue_submit = (HengeVkQueueSubmitFn)dlsym(g_mvk_handle, "vkQueueSubmit");
-        g_mvk_queue_submit2 = (HengeVkQueueSubmit2Fn)dlsym(g_mvk_handle, "vkQueueSubmit2");
-        if (g_mvk_queue_submit2 == NULL) {
-            g_mvk_queue_submit2 = (HengeVkQueueSubmit2Fn)dlsym(g_mvk_handle, "vkQueueSubmit2KHR");
-        }
-        g_mvk_queue_present = (HengeVkQueuePresentKhrFn)dlsym(g_mvk_handle, "vkQueuePresentKHR");
-        g_mvk_get_mem_props2 = (HengeVkGetPhysDevMemProps2Fn)dlsym(g_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2");
-        if (g_mvk_get_mem_props2 == NULL) {
-            g_mvk_get_mem_props2 = (HengeVkGetPhysDevMemProps2Fn)dlsym(g_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2KHR");
-        }
+        /* Resolve exported Vulkan entry points directly via dlsym so wrapped commands remain
+         * available even when vkGetInstanceProcAddr(NULL, name) returns NULL per Vulkan spec. */
+        atomic_store_explicit(&g_mvk_gipa,
+                              (HengeVkGetInstanceProcAddrFn)dlsym(g_mvk_handle, "vkGetInstanceProcAddr"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_gdpa,
+                              (HengeVkGetDeviceProcAddrFn)dlsym(g_mvk_handle, "vkGetDeviceProcAddr"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_create_dev,
+                              (HengeVkCreateDeviceFn)dlsym(g_mvk_handle, "vkCreateDevice"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_destroy_dev,
+                              (HengeVkDestroyDeviceFn)dlsym(g_mvk_handle, "vkDestroyDevice"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_dev_wait_idle,
+                              (HengeVkDeviceWaitIdleFn)dlsym(g_mvk_handle, "vkDeviceWaitIdle"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_queue_submit,
+                              (HengeVkQueueSubmitFn)dlsym(g_mvk_handle, "vkQueueSubmit"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_queue_submit2,
+                              (HengeVkQueueSubmit2Fn)dlsym(g_mvk_handle, "vkQueueSubmit2"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_queue_submit2_khr,
+                              (HengeVkQueueSubmit2Fn)dlsym(g_mvk_handle, "vkQueueSubmit2KHR"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_queue_present,
+                              (HengeVkQueuePresentKhrFn)dlsym(g_mvk_handle, "vkQueuePresentKHR"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_get_mem_props2,
+                              (HengeVkGetPhysDevMemProps2Fn)dlsym(g_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_get_mem_props2_khr,
+                              (HengeVkGetPhysDevMemProps2Fn)dlsym(g_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2KHR"),
+                              memory_order_release);
     }
 }
 
 static int32_t henge_wrap_vkCreateDevice(void *physDev, const void *pCreateInfo, const void *pAlloc, void **pDevice) {
-    if (g_mvk_create_dev == NULL) return -13 /* VK_ERROR_UNKNOWN */;
-    int32_t res = g_mvk_create_dev(physDev, pCreateInfo, pAlloc, pDevice);
-    if (res == 0 && pDevice != NULL && *pDevice != NULL && g_mvk_gdpa != NULL) {
-        HengeVkDeviceWaitIdleFn wi = (HengeVkDeviceWaitIdleFn)g_mvk_gdpa(*pDevice, "vkDeviceWaitIdle");
-        pthread_mutex_lock(&g_venus_dev_mu);
-        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
-            if (g_venus_devices[i].device == NULL) {
-                g_venus_devices[i].device = *pDevice;
-                g_venus_devices[i].wait_idle = wi;
-                break;
-            }
+    HengeVkCreateDeviceFn create_dev = atomic_load_explicit(&g_mvk_create_dev, memory_order_acquire);
+    if (create_dev == NULL) return -13 /* VK_ERROR_UNKNOWN */;
+    int32_t res = create_dev(physDev, pCreateInfo, pAlloc, pDevice);
+    if (res == 0 && pDevice != NULL && *pDevice != NULL) {
+        HengeVkGetDeviceProcAddrFn gdpa = atomic_load_explicit(&g_mvk_gdpa, memory_order_acquire);
+        HengeVkDeviceWaitIdleFn wi = (gdpa != NULL)
+            ? (HengeVkDeviceWaitIdleFn)gdpa(*pDevice, "vkDeviceWaitIdle")
+            : NULL;
+        if (wi == NULL) {
+            wi = atomic_load_explicit(&g_mvk_dev_wait_idle, memory_order_acquire);
         }
-        pthread_mutex_unlock(&g_venus_dev_mu);
+        if (wi != NULL) {
+            pthread_mutex_lock(&g_venus_pause_mu);
+            for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+                if (g_venus_devices[i].device == NULL) {
+                    g_venus_devices[i].device = *pDevice;
+                    g_venus_devices[i].wait_idle = wi;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_venus_pause_mu);
+        }
     }
     return res;
 }
 
 static void henge_wrap_vkDestroyDevice(void *device, const void *pAlloc) {
     if (device != NULL) {
-        pthread_mutex_lock(&g_venus_dev_mu);
+        pthread_mutex_lock(&g_venus_pause_mu);
         for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
             if (g_venus_devices[i].device == device) {
                 g_venus_devices[i].device = NULL;
@@ -3039,42 +3071,65 @@ static void henge_wrap_vkDestroyDevice(void *device, const void *pAlloc) {
         }
         /* Wait for any in-flight pause drain thread to finish vkDeviceWaitIdle() before destroying. */
         while (g_venus_draining_devices > 0U) {
-            pthread_cond_wait(&g_venus_dev_cv, &g_venus_dev_mu);
+            pthread_cond_wait(&g_venus_pause_cv, &g_venus_pause_mu);
         }
-        pthread_mutex_unlock(&g_venus_dev_mu);
+        pthread_mutex_unlock(&g_venus_pause_mu);
     }
-    if (g_mvk_destroy_dev != NULL) {
-        g_mvk_destroy_dev(device, pAlloc);
+    HengeVkDestroyDeviceFn destroy_dev = atomic_load_explicit(&g_mvk_destroy_dev, memory_order_acquire);
+    if (destroy_dev != NULL) {
+        destroy_dev(device, pAlloc);
     }
 }
 
 static int32_t henge_wrap_vkQueueSubmit(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
-    if (g_mvk_queue_submit == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
+    HengeVkQueueSubmitFn fn = atomic_load_explicit(&g_mvk_queue_submit, memory_order_acquire);
+    if (fn == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
     henge_venus_gate_begin_submit();
-    int32_t res = g_mvk_queue_submit(queue, submitCount, pSubmits, fence);
+    int32_t res = fn(queue, submitCount, pSubmits, fence);
+    henge_venus_gate_end_submit();
+    return res;
+}
+
+static int32_t henge_wrap_vkQueueSubmit2_impl(HengeVkQueueSubmit2Fn fn,
+                                              void *queue,
+                                              uint32_t submitCount,
+                                              const void *pSubmits,
+                                              uint64_t fence) {
+    if (fn == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
+    henge_venus_gate_begin_submit();
+    int32_t res = fn(queue, submitCount, pSubmits, fence);
     henge_venus_gate_end_submit();
     return res;
 }
 
 static int32_t henge_wrap_vkQueueSubmit2(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
-    if (g_mvk_queue_submit2 == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
-    henge_venus_gate_begin_submit();
-    int32_t res = g_mvk_queue_submit2(queue, submitCount, pSubmits, fence);
-    henge_venus_gate_end_submit();
-    return res;
+    return henge_wrap_vkQueueSubmit2_impl(
+        atomic_load_explicit(&g_mvk_queue_submit2, memory_order_acquire),
+        queue, submitCount, pSubmits, fence);
+}
+
+static int32_t henge_wrap_vkQueueSubmit2KHR(void *queue, uint32_t submitCount, const void *pSubmits, uint64_t fence) {
+    HengeVkQueueSubmit2Fn fn = atomic_load_explicit(&g_mvk_queue_submit2_khr, memory_order_acquire);
+    if (fn == NULL) {
+        fn = atomic_load_explicit(&g_mvk_queue_submit2, memory_order_acquire);
+    }
+    return henge_wrap_vkQueueSubmit2_impl(fn, queue, submitCount, pSubmits, fence);
 }
 
 static int32_t henge_wrap_vkQueuePresentKHR(void *queue, const void *pPresentInfo) {
-    if (g_mvk_queue_present == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
+    HengeVkQueuePresentKhrFn fn = atomic_load_explicit(&g_mvk_queue_present, memory_order_acquire);
+    if (fn == NULL) return -4 /* VK_ERROR_DEVICE_LOST */;
     henge_venus_gate_begin_submit();
-    int32_t res = g_mvk_queue_present(queue, pPresentInfo);
+    int32_t res = fn(queue, pPresentInfo);
     henge_venus_gate_end_submit();
     return res;
 }
 
-static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2(void *physDev, void *pMemoryProperties) {
-    if (g_mvk_get_mem_props2 == NULL) return;
-    g_mvk_get_mem_props2(physDev, pMemoryProperties);
+static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2_impl(HengeVkGetPhysDevMemProps2Fn fn,
+                                                                 void *physDev,
+                                                                 void *pMemoryProperties) {
+    if (fn == NULL) return;
+    fn(physDev, pMemoryProperties);
     if (pMemoryProperties == NULL) return;
     uint64_t vram_cap = henge_venus_get_vram_cap_bytes();
     uint64_t avail = henge_available_memory_bytes();
@@ -3092,26 +3147,82 @@ static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2(void *physDev, void 
     }
 }
 
+static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2(void *physDev, void *pMemoryProperties) {
+    henge_wrap_vkGetPhysicalDeviceMemoryProperties2_impl(
+        atomic_load_explicit(&g_mvk_get_mem_props2, memory_order_acquire),
+        physDev, pMemoryProperties);
+}
+
+static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2KHR(void *physDev, void *pMemoryProperties) {
+    HengeVkGetPhysDevMemProps2Fn fn = atomic_load_explicit(&g_mvk_get_mem_props2_khr, memory_order_acquire);
+    if (fn == NULL) {
+        fn = atomic_load_explicit(&g_mvk_get_mem_props2, memory_order_acquire);
+    }
+    henge_wrap_vkGetPhysicalDeviceMemoryProperties2_impl(fn, physDev, pMemoryProperties);
+}
+
 static HengeVkVoidFn henge_venus_get_device_proc_addr(void *device, const char *pName) {
     pthread_once(&g_mvk_once, henge_mvk_load_once);
-    HengeVkVoidFn real_fn = (g_mvk_gdpa != NULL) ? g_mvk_gdpa(device, pName) : NULL;
-    if (pName != NULL && real_fn != NULL) {
-        if (strcmp(pName, "vkDestroyDevice") == 0) {
-            if (g_mvk_destroy_dev == NULL) g_mvk_destroy_dev = (HengeVkDestroyDeviceFn)real_fn;
+    if (pName == NULL) {
+        return NULL;
+    }
+    HengeVkGetDeviceProcAddrFn gdpa = atomic_load_explicit(&g_mvk_gdpa, memory_order_acquire);
+    HengeVkVoidFn real_fn = (gdpa != NULL) ? gdpa(device, pName) : NULL;
+    if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_gdpa, (HengeVkGetDeviceProcAddrFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || gdpa != NULL) ? (HengeVkVoidFn)henge_venus_get_device_proc_addr : NULL;
+    }
+    if (strcmp(pName, "vkDestroyDevice") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_destroy_dev, (HengeVkDestroyDeviceFn)real_fn, memory_order_release);
             return (HengeVkVoidFn)henge_wrap_vkDestroyDevice;
         }
-        if (strcmp(pName, "vkQueueSubmit") == 0) {
-            if (g_mvk_queue_submit == NULL) g_mvk_queue_submit = (HengeVkQueueSubmitFn)real_fn;
+        if (device == NULL && atomic_load_explicit(&g_mvk_destroy_dev, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkDestroyDevice;
+        }
+        return NULL;
+    }
+    if (strcmp(pName, "vkQueueSubmit") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_submit, (HengeVkQueueSubmitFn)real_fn, memory_order_release);
             return (HengeVkVoidFn)henge_wrap_vkQueueSubmit;
         }
-        if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0) {
-            if (g_mvk_queue_submit2 == NULL) g_mvk_queue_submit2 = (HengeVkQueueSubmit2Fn)real_fn;
+        if (device == NULL && atomic_load_explicit(&g_mvk_queue_submit, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit;
+        }
+        return NULL;
+    }
+    if (strcmp(pName, "vkQueueSubmit2") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_submit2, (HengeVkQueueSubmit2Fn)real_fn, memory_order_release);
             return (HengeVkVoidFn)henge_wrap_vkQueueSubmit2;
         }
-        if (strcmp(pName, "vkQueuePresentKHR") == 0) {
-            if (g_mvk_queue_present == NULL) g_mvk_queue_present = (HengeVkQueuePresentKhrFn)real_fn;
+        if (device == NULL && atomic_load_explicit(&g_mvk_queue_submit2, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit2;
+        }
+        return NULL;
+    }
+    if (strcmp(pName, "vkQueueSubmit2KHR") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_submit2_khr, (HengeVkQueueSubmit2Fn)real_fn, memory_order_release);
+            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit2KHR;
+        }
+        if (device == NULL && atomic_load_explicit(&g_mvk_queue_submit2_khr, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit2KHR;
+        }
+        return NULL;
+    }
+    if (strcmp(pName, "vkQueuePresentKHR") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_present, (HengeVkQueuePresentKhrFn)real_fn, memory_order_release);
             return (HengeVkVoidFn)henge_wrap_vkQueuePresentKHR;
         }
+        if (device == NULL && atomic_load_explicit(&g_mvk_queue_present, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkQueuePresentKHR;
+        }
+        return NULL;
     }
     return real_fn;
 }
@@ -3119,44 +3230,94 @@ static HengeVkVoidFn henge_venus_get_device_proc_addr(void *device, const char *
 __attribute__((visibility("default")))
 void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void) {
     pthread_once(&g_mvk_once, henge_mvk_load_once);
-    HengeVkVoidFn real_fn = (g_mvk_gipa != NULL) ? g_mvk_gipa(instance, pName) : NULL;
-    if (pName != NULL && real_fn != NULL) {
-        if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
-            if (g_mvk_gdpa == NULL) g_mvk_gdpa = (HengeVkGetDeviceProcAddrFn)real_fn;
-            return (HengeVkVoidFn)henge_venus_get_device_proc_addr;
+    if (pName == NULL) {
+        return NULL;
+    }
+    HengeVkGetInstanceProcAddrFn gipa = atomic_load_explicit(&g_mvk_gipa, memory_order_acquire);
+    HengeVkVoidFn real_fn = (gipa != NULL) ? gipa(instance, pName) : NULL;
+    if (strcmp(pName, "vkGetInstanceProcAddr") == 0) {
+        return (real_fn != NULL || gipa != NULL) ? (HengeVkVoidFn)henge_venus_get_instance_proc_addr : NULL;
+    }
+    /* Return wrappers whenever MoltenVK exports the entry point (via GIPA or direct dlsym),
+     * even if vkGetInstanceProcAddr(NULL, pName) returns NULL for non-global commands. */
+    if (strcmp(pName, "vkGetDeviceProcAddr") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_gdpa, (HengeVkGetDeviceProcAddrFn)real_fn, memory_order_release);
         }
-        if (strcmp(pName, "vkCreateDevice") == 0) {
-            if (g_mvk_create_dev == NULL) g_mvk_create_dev = (HengeVkCreateDeviceFn)real_fn;
-            return (HengeVkVoidFn)henge_wrap_vkCreateDevice;
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_gdpa, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_venus_get_device_proc_addr
+            : NULL;
+    }
+    if (strcmp(pName, "vkCreateDevice") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_create_dev, (HengeVkCreateDeviceFn)real_fn, memory_order_release);
         }
-        if (strcmp(pName, "vkDestroyDevice") == 0) {
-            if (g_mvk_destroy_dev == NULL) g_mvk_destroy_dev = (HengeVkDestroyDeviceFn)real_fn;
-            return (HengeVkVoidFn)henge_wrap_vkDestroyDevice;
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_create_dev, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkCreateDevice
+            : NULL;
+    }
+    if (strcmp(pName, "vkDestroyDevice") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_destroy_dev, (HengeVkDestroyDeviceFn)real_fn, memory_order_release);
         }
-        if (strcmp(pName, "vkQueueSubmit") == 0) {
-            if (g_mvk_queue_submit == NULL) g_mvk_queue_submit = (HengeVkQueueSubmitFn)real_fn;
-            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit;
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_destroy_dev, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkDestroyDevice
+            : NULL;
+    }
+    if (strcmp(pName, "vkQueueSubmit") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_submit, (HengeVkQueueSubmitFn)real_fn, memory_order_release);
         }
-        if (strcmp(pName, "vkQueueSubmit2") == 0 || strcmp(pName, "vkQueueSubmit2KHR") == 0) {
-            if (g_mvk_queue_submit2 == NULL) g_mvk_queue_submit2 = (HengeVkQueueSubmit2Fn)real_fn;
-            return (HengeVkVoidFn)henge_wrap_vkQueueSubmit2;
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_queue_submit, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkQueueSubmit
+            : NULL;
+    }
+    if (strcmp(pName, "vkQueueSubmit2") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_submit2, (HengeVkQueueSubmit2Fn)real_fn, memory_order_release);
         }
-        if (strcmp(pName, "vkQueuePresentKHR") == 0) {
-            if (g_mvk_queue_present == NULL) g_mvk_queue_present = (HengeVkQueuePresentKhrFn)real_fn;
-            return (HengeVkVoidFn)henge_wrap_vkQueuePresentKHR;
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_queue_submit2, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkQueueSubmit2
+            : NULL;
+    }
+    if (strcmp(pName, "vkQueueSubmit2KHR") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_submit2_khr, (HengeVkQueueSubmit2Fn)real_fn, memory_order_release);
         }
-        if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0 ||
-            strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) {
-            if (g_mvk_get_mem_props2 == NULL) g_mvk_get_mem_props2 = (HengeVkGetPhysDevMemProps2Fn)real_fn;
-            return (HengeVkVoidFn)henge_wrap_vkGetPhysicalDeviceMemoryProperties2;
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_queue_submit2_khr, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkQueueSubmit2KHR
+            : NULL;
+    }
+    if (strcmp(pName, "vkQueuePresentKHR") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_queue_present, (HengeVkQueuePresentKhrFn)real_fn, memory_order_release);
         }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_queue_present, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkQueuePresentKHR
+            : NULL;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_get_mem_props2, (HengeVkGetPhysDevMemProps2Fn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_get_mem_props2, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkGetPhysicalDeviceMemoryProperties2
+            : NULL;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_get_mem_props2_khr, (HengeVkGetPhysDevMemProps2Fn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_get_mem_props2_khr, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkGetPhysicalDeviceMemoryProperties2KHR
+            : NULL;
     }
     return real_fn;
 }
 
 bool henge_venus_has_vulkan_runtime(void) {
     pthread_once(&g_mvk_once, henge_mvk_load_once);
-    return g_mvk_handle != NULL && g_mvk_gipa != NULL;
+    return g_mvk_handle != NULL && atomic_load_explicit(&g_mvk_gipa, memory_order_acquire) != NULL;
 }
 #else
 void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void) {

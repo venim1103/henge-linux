@@ -246,6 +246,9 @@ int henge_gpu_swapchain_publish(HengeGpuSwapchain *sc,
         pthread_mutex_unlock(&sc->mu);
         return -1;
     }
+    if (sc->slots[slot_idx].mtl_texture != NULL) {
+        release_shared_event_handle(&sc->slots[slot_idx].mtl_texture);
+    }
     if (sc->slots[slot_idx].shared_event != shared_event) {
         release_shared_event_handle(&sc->slots[slot_idx].shared_event);
     }

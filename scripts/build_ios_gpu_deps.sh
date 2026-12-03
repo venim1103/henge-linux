@@ -5,8 +5,9 @@
 #      Pinned: godotengine/godot-angle-static tag chromium/7578 (89bab1e / ANGLE d39da9a)
 #   2. libepoxy 1.5.10 (libepoxy.a, patched for static ANGLE iOS dispatch)
 #      Pinned: libepoxy-1.5.10.tar.xz (SHA256 072cda4b59dd098bba8c2363a6247299db1fa89411dc221c8b81b8ee8192e623)
-#   3. libvirglrenderer 1.2.0 (libvirglrenderer.a, -Dplatforms=egl -Dvenus=false)
+#   3. libvirglrenderer 1.2.0 (libvirglrenderer.a, -Dplatforms=auto -Dvenus=true -Dvulkan-dload=true)
 #      Pinned: gitlab.freedesktop.org/virgl/virglrenderer tag 1.2.0
+#   4. MoltenVK.framework v1.4.2 (dynamic ios-arm64 framework for Venus Vulkan)
 
 set -euo pipefail
 
@@ -63,12 +64,14 @@ fi
 MVK_FW_DIR="$GPU_DEPS/frameworks/MoltenVK.framework"
 MVK_SOURCE_ID="${MOLTENVK_XCFRAMEWORK:-${MOLTENVK_TAR_URL:-$MOLTENVK_DEFAULT_URL}}"
 MVK_SOURCE_HASH="$(printf '%s' "$MVK_SOURCE_ID" | shasum -a 256 | awk '{print $1}' | cut -c1-12)"
-MVK_STAMP_EXPECTED="moltenvk-${MOLTENVK_VER}-ios-arm64-dynamic-v1-${MVK_SOURCE_HASH}"
+MVK_STAMP_PREFIX="moltenvk-${MOLTENVK_VER}-ios-arm64-dynamic-v2-${MVK_SOURCE_HASH}"
 MVK_STAMP_FILE="$GPU_DEPS/.moltenvk-build-stamp"
 mvk_up_to_date=0
-if [ -s "$MVK_FW_DIR/MoltenVK" ] && [ -s "$MVK_STAMP_FILE" ] && \
-   [ "$(cat "$MVK_STAMP_FILE")" = "$MVK_STAMP_EXPECTED" ]; then
-    mvk_up_to_date=1
+if [ -s "$MVK_FW_DIR/MoltenVK" ] && [ -s "$MVK_STAMP_FILE" ]; then
+    MVK_CUR_BIN_HASH="$(shasum -a 256 "$MVK_FW_DIR/MoltenVK" | awk '{print $1}')"
+    if [ "$(cat "$MVK_STAMP_FILE")" = "${MVK_STAMP_PREFIX}:${MVK_CUR_BIN_HASH}" ]; then
+        mvk_up_to_date=1
+    fi
 fi
 
 have_all_cached=1
@@ -357,9 +360,12 @@ for name, val in [
     PY_WITH_YAML="$(command -v python3)"
     if ! "$PY_WITH_YAML" -c "import yaml, mako" >/dev/null 2>&1; then
         PY_VENV="$WORK_DIR/pyyaml_venv"
-        if [ ! -x "$PY_VENV/bin/python3" ]; then
+        if [ ! -x "$PY_VENV/bin/python3" ] || ! "$PY_VENV/bin/python3" -c "import sys" >/dev/null 2>&1; then
+            rm -rf "$PY_VENV"
             "$PY_WITH_YAML" -m venv "$PY_VENV"
-            "$PY_VENV/bin/pip" install --quiet pyyaml mako
+        fi
+        if ! "$PY_VENV/bin/python3" -c "import yaml, mako" >/dev/null 2>&1; then
+            "$PY_VENV/bin/python3" -m pip install --quiet pyyaml mako
         fi
         PY_WITH_YAML="$PY_VENV/bin/python3"
     fi
@@ -420,7 +426,7 @@ if [ "$mvk_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
         MVK_SLICE="$(find "$MOLTENVK_XCFRAMEWORK" -maxdepth 4 -type d -name 'MoltenVK.framework' -path '*ios-arm64/*' ! -path '*simulator*' ! -path '*static*' 2>/dev/null | head -n 1 || true)"
     else
         MVK_URL="${MOLTENVK_TAR_URL:-$MOLTENVK_DEFAULT_URL}"
-        MVK_TAR="$WORK_DIR/MoltenVK-${MOLTENVK_VER}-ios.tar"
+        MVK_TAR="$WORK_DIR/MoltenVK-${MOLTENVK_VER}-${MVK_SOURCE_HASH}-ios.tar"
         echo "[gpu-deps] Fetching Khronos MoltenVK v${MOLTENVK_VER} iOS dynamic framework"
         if [ ! -s "$MVK_TAR" ]; then
             curl -fL --retry 3 -o "${MVK_TAR}.part" "$MVK_URL"
@@ -452,8 +458,9 @@ if [ "$mvk_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
     mkdir -p "$GPU_DEPS/frameworks"
     rm -rf "$MVK_FW_DIR"
     cp -R "$MVK_SLICE" "$MVK_FW_DIR"
-    printf '%s\n' "$MVK_STAMP_EXPECTED" > "$MVK_STAMP_FILE"
-    echo "[gpu-deps] Staged dynamic ios-arm64 MoltenVK.framework v${MOLTENVK_VER}:"
+    MVK_BIN_HASH="$(shasum -a 256 "$MVK_FW_DIR/MoltenVK" | awk '{print $1}')"
+    printf '%s:%s\n' "$MVK_STAMP_PREFIX" "$MVK_BIN_HASH" > "$MVK_STAMP_FILE"
+    echo "[gpu-deps] Staged dynamic ios-arm64 MoltenVK.framework v${MOLTENVK_VER} (sha256=${MVK_BIN_HASH:0:12}):"
     ls -lh "$MVK_FW_DIR/MoltenVK"
 else
     echo "[gpu-deps] Using cached MoltenVK.framework in $MVK_FW_DIR"
