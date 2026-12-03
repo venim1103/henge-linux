@@ -1746,10 +1746,13 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 0U, &spx, &sw, &sh, &sstride) == -1);
     henge_virtio_gpu_destroy(vgpu);
 
-    /* 5. Multi-threaded Venus willResignActive pause/resume gate. */
+    /* 5. Multi-threaded Venus willResignActive pause/resume gate + bounded timeout_ms. */
     HENGE_CHECK(!henge_venus_gate_is_paused());
-    henge_venus_gate_pause(250U);
+    henge_venus_gate_begin_submit();
+    /* Pausing with an in-flight submit must return promptly within timeout_ms (not deadlock). */
+    henge_venus_gate_pause(20U);
     HENGE_CHECK(henge_venus_gate_is_paused());
+    henge_venus_gate_end_submit();
     henge_venus_gate_resume();
     HENGE_CHECK(!henge_venus_gate_is_paused());
 }

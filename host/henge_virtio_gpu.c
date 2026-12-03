@@ -902,7 +902,8 @@ int henge_virtio_gpu_get_scanout_rect(const HengeVirtioGpuDevice *dev,
 }
 
 static const uint8_t *resolve_scanout_base_locked(const HengeGpuResourceSlot *res) {
-    if (res == NULL || res->width == 0U || res->height == 0U || res->stride < res->width * 4U) {
+    if (res == NULL || res->width == 0U || res->height == 0U ||
+        (uint64_t)res->stride < (uint64_t)res->width * 4ULL) {
         return NULL;
     }
     if (res->pixels != NULL) {
