@@ -589,10 +589,16 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             HvFbVgpuSnapshot vgpuSnap;
             memset(&vgpuSnap, 0, sizeof vgpuSnap);
             BOOL vgpuMode = (hv_fb_display_peek_vgpu(fb, &vgpuSnap) == 0 && vgpuSnap.active != 0);
-            BOOL hasIoSurface = (vgpuMode && vgpuSnap.iosurface != NULL &&
+            id<MTLTexture> directMetalTex = (vgpuMode && vgpuSnap.mtl_texture != NULL)
+                ? (__bridge id<MTLTexture>)vgpuSnap.mtl_texture
+                : nil;
+            BOOL hasDirectMetalTex = (directMetalTex != nil &&
+                                      vgpuSnap.iosurface_w >= 4u && vgpuSnap.iosurface_h >= 4u &&
+                                      vgpuSnap.iosurface_w <= 8192u && vgpuSnap.iosurface_h <= 8192u);
+            BOOL hasIoSurface = (!hasDirectMetalTex && vgpuMode && vgpuSnap.iosurface != NULL &&
                                  vgpuSnap.iosurface_w >= 4u && vgpuSnap.iosurface_h >= 4u &&
                                  vgpuSnap.iosurface_w <= 8192u && vgpuSnap.iosurface_h <= 8192u);
-            if (hasIoSurface) {
+            if (hasDirectMetalTex || hasIoSurface) {
                 px = NULL;
                 w = vgpuSnap.iosurface_w;
                 h = vgpuSnap.iosurface_h;
@@ -636,10 +642,12 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             }
 
             if (vgpuMode) {
-                BOOL surfaceDirty = hasIoSurface
-                    ? (!ioSurfaceTexture || curIoSurfaceID == 0u || lastIoSurfaceID != curIoSurfaceID ||
-                       ioTexW != w || ioTexH != h)
-                    : (!texture || texW != w || texH != h || vgpuForceFullUpload);
+                BOOL surfaceDirty = hasDirectMetalTex
+                    ? NO
+                    : (hasIoSurface
+                        ? (!ioSurfaceTexture || curIoSurfaceID == 0u || lastIoSurfaceID != curIoSurfaceID ||
+                           ioTexW != w || ioTexH != h)
+                        : (!texture || texW != w || texH != h || vgpuForceFullUpload));
                 BOOL needsPresent = (vgpuSnap.epoch != lastVgpuEpoch) || sizeChanged || surfaceDirty;
                 if (!needsPresent) return;
             } else {
@@ -670,7 +678,15 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             uint64_t waitSignalValue = 0ull;
             BOOL useSrgb = (vgpuMode && vgpuSnap.is_srgb != 0);
 
-            if (vgpuMode && vgpuSnap.iosurface != NULL &&
+            if (hasDirectMetalTex) {
+                uploadTex = directMetalTex;
+                w = vgpuSnap.iosurface_w;
+                h = vgpuSnap.iosurface_h;
+                if (vgpuSnap.shared_event != NULL && vgpuSnap.signal_value > 0ull) {
+                    waitSharedEvent = (__bridge id<MTLSharedEvent>)vgpuSnap.shared_event;
+                    waitSignalValue = vgpuSnap.signal_value;
+                }
+            } else if (vgpuMode && vgpuSnap.iosurface != NULL &&
                 vgpuSnap.iosurface_w >= 4u && vgpuSnap.iosurface_h >= 4u) {
                 /* Zero-copy IOSurfaceRef consumer path (Phase 0.3.0-C). */
                 if (!ioSurfaceTexture || curIoSurfaceID == 0u || lastIoSurfaceID != curIoSurfaceID ||
@@ -821,7 +837,8 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
 
             os_unfair_lock_lock(&lock);
             unfairLocked = YES;
-            BOOL validTex = (uploadTex == texture || uploadTex == ioSurfaceTexture);
+            BOOL validTex = (uploadTex == texture || uploadTex == ioSurfaceTexture ||
+                             (directMetalTex != nil && uploadTex == directMetalTex));
             if (!fb || layer != curLayer || curLayer.hidden || !validTex || !queue || !activePipe) {
                 return;
             }
@@ -1604,15 +1621,26 @@ static void vgpu_sync_scanout0(HvVirtioGpuPci *g, int force_full) {
     if (g->worker != NULL) {
         HengeGpuSwapchainSlot sc_slot;
         if (henge_virgl_worker_get_front_surface(g->worker, 0u, &sc_slot) == 0 &&
-            sc_slot.iosurface != NULL && sc_slot.width > 0u && sc_slot.height > 0u) {
-            hv_fb_display_set_iosurface(g->fb, sc_slot.iosurface, sc_slot.width, sc_slot.height,
-                                        sc_slot.shared_event, sc_slot.signal_value, sc_slot.is_srgb ? 1 : 0);
+            sc_slot.mtl_texture != NULL && sc_slot.width > 0u && sc_slot.height > 0u) {
+            hv_fb_display_set_metal_texture(g->fb, sc_slot.mtl_texture, sc_slot.width, sc_slot.height,
+                                            sc_slot.shared_event, sc_slot.signal_value, sc_slot.is_srgb ? 1 : 0);
+            hv_fb_display_set_iosurface(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
             has_iosurface = 1;
             wake = 1;
         } else {
-            hv_fb_display_set_iosurface(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
+            hv_fb_display_set_metal_texture(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
+            if (henge_virgl_worker_get_front_surface(g->worker, 0u, &sc_slot) == 0 &&
+                sc_slot.iosurface != NULL && sc_slot.width > 0u && sc_slot.height > 0u) {
+                hv_fb_display_set_iosurface(g->fb, sc_slot.iosurface, sc_slot.width, sc_slot.height,
+                                            sc_slot.shared_event, sc_slot.signal_value, sc_slot.is_srgb ? 1 : 0);
+                has_iosurface = 1;
+                wake = 1;
+            } else {
+                hv_fb_display_set_iosurface(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
+            }
         }
     } else {
+        hv_fb_display_set_metal_texture(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
         hv_fb_display_set_iosurface(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
     }
     if (henge_virtio_gpu_get_scanout_frame(g->gpu, 0u, &px, &w, &h, &stride) == 0 && px != NULL) {
@@ -1704,6 +1732,7 @@ static void vgpu_reset(HvVirtio *v) {
     hengelinux_render_lock();
     if (g->fb) {
         hv_fb_display_set_host_buffer(g->fb, NULL, 0u, 0u, 0u, 0u);
+        hv_fb_display_set_metal_texture(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
         hv_fb_display_set_iosurface(g->fb, NULL, 0u, 0u, NULL, 0ull, 0);
         hv_fb_display_set_cursor(g->fb, NULL, 0u, 0u, 0u, 0, 0, 0, 0, 0, 0ull, 0ull);
     }
@@ -2131,12 +2160,17 @@ static uint32_t g_wv_gpu_vram_mib = 128u;
 static uint32_t g_wv_gpu_num_scanouts = 1u;
 
 static HvVirtioGpuPci *henge_virtio_gpu_pci_create(HvMachine *m, HvPcie *bus, HvFbDisplay *fb) {
-    HengeGpuBackendMode mode = (g_wv_gpu_backend_mode == 1)
-        ? HENGE_GPU_BACKEND_VIRGL_3D
-        : HENGE_GPU_BACKEND_GOP_2D;
+    HengeGpuBackendMode mode = HENGE_GPU_BACKEND_GOP_2D;
+    if (g_wv_gpu_backend_mode == 1) {
+        mode = HENGE_GPU_BACKEND_VIRGL_3D;
+    } else if (g_wv_gpu_backend_mode == 2) {
+        mode = HENGE_GPU_BACKEND_VENUS_VK;
+    } else if (g_wv_gpu_backend_mode == 3) {
+        mode = HENGE_GPU_BACKEND_HYBRID_3D;
+    }
     uint32_t vram_mib = g_wv_gpu_vram_mib;
     if (vram_mib < 64u || vram_mib > 2048u) {
-        vram_mib = (mode == HENGE_GPU_BACKEND_VIRGL_3D) ? 512u : 128u;
+        vram_mib = (mode != HENGE_GPU_BACKEND_GOP_2D) ? 512u : 128u;
     }
     HengeVirtioGpuConfig cfg;
     if (henge_virtio_gpu_init_config(mode, vram_mib, &cfg) != 0) return NULL;
@@ -2156,12 +2190,14 @@ static HvVirtioGpuPci *henge_virtio_gpu_pci_create(HvMachine *m, HvPcie *bus, Hv
 
     uint64_t pci_features = HENGE_VIRTIO_GPU_F_EDID;
     uint32_t num_capsets = 0u;
-    if (mode == HENGE_GPU_BACKEND_VIRGL_3D && henge_virtio_gpu_has_virglrenderer()) {
+    bool want_virgl = (mode == HENGE_GPU_BACKEND_VIRGL_3D || mode == HENGE_GPU_BACKEND_HYBRID_3D);
+    bool want_venus = (mode == HENGE_GPU_BACKEND_VENUS_VK || mode == HENGE_GPU_BACKEND_HYBRID_3D);
+    if ((want_virgl || want_venus) && henge_virtio_gpu_has_virglrenderer()) {
         HengeVirglWorkerConfig wcfg;
         memset(&wcfg, 0, sizeof wcfg);
         wcfg.gpu = gpu;
-        wcfg.enable_virgl = true;
-        wcfg.enable_venus = false;
+        wcfg.enable_virgl = want_virgl;
+        wcfg.enable_venus = want_venus;
         wcfg.vram_mib = vram_mib;
         wcfg.callback_opaque = g;
         wcfg.on_complete = vgpu_worker_complete;
@@ -2229,6 +2265,7 @@ void hv_winvirt_destroy(HvWinVirt *b) {
         hengelinux_render_lock();
         if (b->fb) {
             hv_fb_display_set_host_buffer(b->fb, NULL, 0u, 0u, 0u, 0u);
+            hv_fb_display_set_metal_texture(b->fb, NULL, 0u, 0u, NULL, 0ull, 0);
             hv_fb_display_set_iosurface(b->fb, NULL, 0u, 0u, NULL, 0ull, 0);
             hv_fb_display_set_cursor(b->fb, NULL, 0u, 0u, 0u, 0, 0, 0, 0, 0, 0ull, 0ull);
         }
@@ -2302,10 +2339,10 @@ void hv_winvirt_set_virtio_gpu(int enable) {
 
 void hv_winvirt_set_virtio_gpu_config(int enable, int backend_mode, uint32_t vram_mib) {
     g_wv_enable_virtio_gpu = enable ? 1 : 0;
-    g_wv_gpu_backend_mode = (backend_mode == 1) ? 1 : 0;
+    g_wv_gpu_backend_mode = (backend_mode >= 0 && backend_mode <= 3) ? backend_mode : 0;
     g_wv_gpu_vram_mib = (vram_mib >= 64u && vram_mib <= 2048u)
         ? vram_mib
-        : (g_wv_gpu_backend_mode == 1 ? 512u : 128u);
+        : ((g_wv_gpu_backend_mode >= 1 && g_wv_gpu_backend_mode <= 3) ? 512u : 128u);
 }
 
 void hv_winvirt_set_virtio_gpu_num_scanouts(uint32_t num_scanouts) {
@@ -2806,6 +2843,7 @@ void hv_winvm_send_ctrl_alt_del(void) {
     void *vgpu_iosurface;
     uint32_t vgpu_iosurface_w;
     uint32_t vgpu_iosurface_h;
+    void *vgpu_mtl_texture;
     void *vgpu_shared_event;
     uint64_t vgpu_signal_value;
     int vgpu_is_srgb;""",
@@ -2845,6 +2883,7 @@ void hv_fb_metal_destroy(HvFbDisplay *fb);""",
     void *iosurface;
     uint32_t iosurface_w;
     uint32_t iosurface_h;
+    void *mtl_texture;
     void *shared_event;
     uint64_t signal_value;
     int is_srgb;
@@ -2853,6 +2892,7 @@ void hv_fb_metal_destroy(HvFbDisplay *fb);""",
 int hv_fb_display_get_frame(HvFbDisplay *fb, const uint8_t **pixels, uint32_t *w, uint32_t *h, uint32_t *stride);
 void hv_fb_display_set_host_buffer(HvFbDisplay *fb, const uint8_t *host_ptr, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc);
 void hv_fb_display_set_iosurface(HvFbDisplay *fb, void *iosurface, uint32_t width, uint32_t height, void *shared_event, uint64_t signal_value, int is_srgb);
+void hv_fb_display_set_metal_texture(HvFbDisplay *fb, void *mtl_texture, uint32_t width, uint32_t height, void *shared_event, uint64_t signal_value, int is_srgb);
 void hv_fb_display_mark_vgpu_dirty(HvFbDisplay *fb, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int full);
 void hv_fb_display_set_cursor(HvFbDisplay *fb, const uint8_t *host_ptr, uint32_t width, uint32_t height, uint32_t stride, int32_t x, int32_t y, int32_t hot_x, int32_t hot_y, int visible, uint64_t tex_gen, uint64_t pos_gen);
 int hv_fb_display_peek_vgpu(HvFbDisplay *fb, HvFbVgpuSnapshot *out);
@@ -2944,7 +2984,7 @@ void hv_fb_display_set_host_buffer(HvFbDisplay *fb, const uint8_t *host_ptr, uin
         fb->vgpu_height = 0;
         fb->vgpu_stride = 0;
         fb->vgpu_fourcc = 0;
-        fb->vgpu_active = (fb->vgpu_iosurface != NULL) ? 1 : 0;
+        fb->vgpu_active = (fb->vgpu_iosurface != NULL || fb->vgpu_mtl_texture != NULL) ? 1 : 0;
         fb->vgpu_dirty_valid = 0;
         fb->vgpu_dirty_full = 0;
         fb->vgpu_dirty_x0 = 0u;
@@ -2961,15 +3001,44 @@ void hv_fb_display_set_iosurface(HvFbDisplay *fb, void *iosurface, uint32_t widt
     if (!fb) return;
     pthread_mutex_lock(&fb->mu);
     henge_fb_cf_replace(&fb->vgpu_iosurface, iosurface);
-    fb->vgpu_iosurface_w = iosurface ? width : 0u;
-    fb->vgpu_iosurface_h = iosurface ? height : 0u;
-    henge_fb_cf_replace(&fb->vgpu_shared_event, iosurface ? shared_event : NULL);
-    fb->vgpu_signal_value = iosurface ? signal_value : 0ull;
-    fb->vgpu_is_srgb = is_srgb ? 1 : 0;
-    fb->vgpu_active = (fb->vgpu_iosurface != NULL || fb->vgpu_host != NULL) ? 1 : 0;
     if (iosurface) {
+        fb->vgpu_iosurface_w = width;
+        fb->vgpu_iosurface_h = height;
+        henge_fb_cf_replace(&fb->vgpu_shared_event, shared_event);
+        fb->vgpu_signal_value = signal_value;
+        fb->vgpu_is_srgb = is_srgb ? 1 : 0;
         fb->vgpu_epoch++;
+    } else if (fb->vgpu_mtl_texture == NULL) {
+        fb->vgpu_iosurface_w = 0u;
+        fb->vgpu_iosurface_h = 0u;
+        henge_fb_cf_replace(&fb->vgpu_shared_event, NULL);
+        fb->vgpu_signal_value = 0ull;
+        fb->vgpu_is_srgb = 0;
     }
+    fb->vgpu_active = (fb->vgpu_iosurface != NULL || fb->vgpu_mtl_texture != NULL || fb->vgpu_host != NULL) ? 1 : 0;
+    pthread_mutex_unlock(&fb->mu);
+}
+
+void hv_fb_display_set_metal_texture(HvFbDisplay *fb, void *mtl_texture, uint32_t width, uint32_t height,
+                                     void *shared_event, uint64_t signal_value, int is_srgb) {
+    if (!fb) return;
+    pthread_mutex_lock(&fb->mu);
+    henge_fb_cf_replace(&fb->vgpu_mtl_texture, mtl_texture);
+    if (mtl_texture) {
+        fb->vgpu_iosurface_w = width;
+        fb->vgpu_iosurface_h = height;
+        henge_fb_cf_replace(&fb->vgpu_shared_event, shared_event);
+        fb->vgpu_signal_value = signal_value;
+        fb->vgpu_is_srgb = is_srgb ? 1 : 0;
+        fb->vgpu_epoch++;
+    } else if (fb->vgpu_iosurface == NULL) {
+        fb->vgpu_iosurface_w = 0u;
+        fb->vgpu_iosurface_h = 0u;
+        henge_fb_cf_replace(&fb->vgpu_shared_event, NULL);
+        fb->vgpu_signal_value = 0ull;
+        fb->vgpu_is_srgb = 0;
+    }
+    fb->vgpu_active = (fb->vgpu_iosurface != NULL || fb->vgpu_mtl_texture != NULL || fb->vgpu_host != NULL) ? 1 : 0;
     pthread_mutex_unlock(&fb->mu);
 }
 
@@ -3063,6 +3132,7 @@ int hv_fb_display_peek_vgpu(HvFbDisplay *fb, HvFbVgpuSnapshot *out) {
     out->iosurface = fb->vgpu_iosurface;
     out->iosurface_w = fb->vgpu_iosurface_w;
     out->iosurface_h = fb->vgpu_iosurface_h;
+    out->mtl_texture = fb->vgpu_mtl_texture;
     out->shared_event = fb->vgpu_shared_event;
     out->signal_value = fb->vgpu_signal_value;
     out->is_srgb = fb->vgpu_is_srgb;

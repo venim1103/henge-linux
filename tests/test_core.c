@@ -1682,6 +1682,43 @@ static void test_phase8_milestone81_blobs_hostmem_fences(void) {
     pthread_mutex_destroy(&sink.mu);
 }
 
+static void test_phase8_milestone82_venus_gate_and_budget(void) {
+    /* 1. Shader cache ceiling bumped to 128 MiB & VK_EXT_memory_budget Jetsam clamping. */
+    HENGE_CHECK(HENGE_SHADER_CACHE_MAX_BYTES == (128ULL * 1024ULL * 1024ULL));
+    /* Reported 1024 MiB budget with 512 MiB VRAM cap and 800 MiB avail -> capped at 480 MiB (800 - 320 floor). */
+    HENGE_CHECK(henge_gpu_clamp_memory_budget(1024ULL << 20, 512ULL << 20, 800ULL << 20) == (480ULL << 20));
+    /* When avail is 4096 MiB and VRAM cap is 512 MiB, clamps to 512 MiB VRAM cap. */
+    HENGE_CHECK(henge_gpu_clamp_memory_budget(2048ULL << 20, 512ULL << 20, 4096ULL << 20) == (512ULL << 20));
+    /* When avail drops below 320 MiB floor (256 MiB), budget clamps to 0 MiB. */
+    HENGE_CHECK(henge_gpu_clamp_memory_budget(512ULL << 20, 512ULL << 20, 256ULL << 20) == 0ULL);
+
+    /* 2. Hybrid & Venus-only GPU RAM reserve tiers. */
+    HENGE_CHECK(henge_gpu_ram_reserve_mib(3, 3350ULL << 20) == 640U);
+    HENGE_CHECK(henge_gpu_ram_reserve_mib(3, 5120ULL << 20) == 1024U);
+    HENGE_CHECK(henge_gpu_ram_reserve_mib(4, 3350ULL << 20) == 512U);
+    HENGE_CHECK(henge_gpu_ram_reserve_mib(4, 5120ULL << 20) == 896U);
+
+    /* 3. Swapchain direct Metal texture publishing + RAII cleanup. */
+    HengeGpuSwapchain *sc = henge_gpu_swapchain_create();
+    HENGE_CHECK(sc != NULL);
+    int fake_tex = 0x5A;
+    int fake_ev = 0x99;
+    HENGE_CHECK(henge_gpu_swapchain_publish_metal_texture(sc, &fake_tex, 1920U, 1080U, &fake_ev, 42ULL, true) == 0);
+    HengeGpuSwapchainSlot front;
+    memset(&front, 0, sizeof(front));
+    HENGE_CHECK(henge_gpu_swapchain_get_front(sc, &front) == 0);
+    HENGE_CHECK(front.mtl_texture == &fake_tex && front.iosurface == NULL);
+    HENGE_CHECK(front.width == 1920U && front.height == 1080U && front.signal_value == 42ULL && front.is_srgb);
+    henge_gpu_swapchain_destroy(sc);
+
+    /* 4. Multi-threaded Venus willResignActive pause/resume gate. */
+    HENGE_CHECK(!henge_venus_gate_is_paused());
+    henge_venus_gate_pause(250U);
+    HENGE_CHECK(henge_venus_gate_is_paused());
+    henge_venus_gate_resume();
+    HENGE_CHECK(!henge_venus_gate_is_paused());
+}
+
 int main(void) {
     test_unix_socket_path_bounds();
     test_mmu_granule_decoding();
@@ -1693,6 +1730,7 @@ int main(void) {
     test_virgl_async_worker();
     test_phase030c_swapchain_jetsam_cache_telemetry();
     test_phase8_milestone81_blobs_hostmem_fences();
+    test_phase8_milestone82_venus_gate_and_budget();
     test_console_log_capture();
     test_qcow2_and_storage_tools();
     test_cidata_fat16_generator();

@@ -265,12 +265,19 @@ bool henge_is_entitled_high_memory(void) {
 }
 
 uint32_t henge_gpu_ram_reserve_mib(int gpu_backend_mode, uint64_t avail_memory_bytes) {
+    bool high_mem = (avail_memory_bytes >= (4096ULL * 1024ULL * 1024ULL));
     if (gpu_backend_mode == 1) { /* VirGL 3D Metal */
         /* Reserve +768 MiB on entitled high-memory devices, +448 MiB on standard ledger. */
-        return (avail_memory_bytes >= (4096ULL * 1024ULL * 1024ULL)) ? 768U : 448U;
+        return high_mem ? 768U : 448U;
     }
     if (gpu_backend_mode == 2) { /* Enhanced 2D VirtIO-GPU KMS */
         return 32U;
+    }
+    if (gpu_backend_mode == 3) { /* Hybrid VirGL 3D + Venus Vulkan */
+        return high_mem ? 1024U : 640U;
+    }
+    if (gpu_backend_mode == 4) { /* Venus Vulkan + Zink (single-backend) */
+        return high_mem ? 896U : 512U;
     }
     return 0U;
 }

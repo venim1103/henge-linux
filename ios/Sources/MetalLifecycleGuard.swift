@@ -48,8 +48,9 @@ final class MetalLifecycleGuard: ObservableObject {
         guard !isPaused else { return }
         isPaused = true
         hengelinux_set_render_paused(true)
-        // Synchronously drain the dedicated VirGL/ANGLE worker queue before
-        // UIKit revokes GPU privileges on willResignActive.
+        // Synchronously drain both Venus Vulkan queues (vkDeviceWaitIdle) and the
+        // dedicated VirGL/ANGLE worker queue before UIKit revokes GPU privileges.
+        henge_venus_gate_pause(250)
         henge_virgl_drain_active_worker(250)
     }
 
@@ -57,6 +58,7 @@ final class MetalLifecycleGuard: ObservableObject {
         guard isPaused else { return }
         isPaused = false
         hengelinux_set_render_paused(false)
+        henge_venus_gate_resume()
     }
 
     /// Serializes Metal drawable acquisition/commit against `willResignActive`

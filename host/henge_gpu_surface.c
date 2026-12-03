@@ -133,6 +133,7 @@ static void release_shared_event_handle(void **ev_ptr) {
 static void teardown_slots_locked(HengeGpuSwapchain *sc) {
     for (uint32_t i = 0U; i < HENGE_GPU_SWAPCHAIN_SLOTS; i++) {
         release_shared_event_handle(&sc->slots[i].shared_event);
+        release_shared_event_handle(&sc->slots[i].mtl_texture);
         release_surface_handle(&sc->slots[i].iosurface);
         memset(&sc->slots[i], 0, sizeof(sc->slots[i]));
     }
@@ -258,6 +259,53 @@ int henge_gpu_swapchain_publish(HengeGpuSwapchain *sc,
     return 0;
 }
 
+int henge_gpu_swapchain_publish_metal_texture(HengeGpuSwapchain *sc,
+                                              void *mtl_texture,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              void *shared_event,
+                                              uint64_t signal_value,
+                                              bool is_srgb) {
+    if (sc == NULL || mtl_texture == NULL || width == 0U || height == 0U ||
+        width > 7680U || height > 4320U) {
+        return -1;
+    }
+    pthread_mutex_lock(&sc->mu);
+    uint32_t slot_idx = sc->has_front ? ((sc->front_idx + 1U) % HENGE_GPU_SWAPCHAIN_SLOTS) : 0U;
+    HengeGpuSwapchainSlot *s = &sc->slots[slot_idx];
+    if (s->mtl_texture != mtl_texture) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        CFRetain((CFTypeRef)mtl_texture);
+#endif
+        release_shared_event_handle(&s->mtl_texture);
+        s->mtl_texture = mtl_texture;
+    }
+    if (s->shared_event != shared_event) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (shared_event != NULL) {
+            CFRetain((CFTypeRef)shared_event);
+        }
+#endif
+        release_shared_event_handle(&s->shared_event);
+        s->shared_event = shared_event;
+    }
+    s->width = width;
+    s->height = height;
+    s->bytes_per_row = align_stride_64(width);
+    s->signal_value = signal_value;
+    s->is_srgb = is_srgb;
+    s->generation = sc->next_gen++;
+    if (s->alloc_generation == 0ULL) {
+        s->alloc_generation = sc->next_alloc_gen++;
+    }
+    sc->width = width;
+    sc->height = height;
+    sc->front_idx = slot_idx;
+    sc->has_front = true;
+    pthread_mutex_unlock(&sc->mu);
+    return 0;
+}
+
 int henge_gpu_swapchain_get_front(const HengeGpuSwapchain *sc,
                                   HengeGpuSwapchainSlot *out_slot) {
     if (sc == NULL || out_slot == NULL) {
@@ -266,7 +314,8 @@ int henge_gpu_swapchain_get_front(const HengeGpuSwapchain *sc,
     memset(out_slot, 0, sizeof(*out_slot));
     HengeGpuSwapchain *mut = (HengeGpuSwapchain *)sc;
     pthread_mutex_lock(&mut->mu);
-    if (!sc->has_front || sc->slots[sc->front_idx].iosurface == NULL) {
+    if (!sc->has_front ||
+        (sc->slots[sc->front_idx].iosurface == NULL && sc->slots[sc->front_idx].mtl_texture == NULL)) {
         pthread_mutex_unlock(&mut->mu);
         return -1;
     }
@@ -338,6 +387,24 @@ bool henge_gpu_check_vram_budget(uint64_t requested_bytes,
         }
     }
     return true;
+}
+
+uint64_t henge_gpu_clamp_memory_budget(uint64_t reported_budget_bytes,
+                                       uint64_t vram_cap_bytes,
+                                       uint64_t avail_memory_bytes) {
+    uint64_t budget = reported_budget_bytes;
+    if (vram_cap_bytes > 0ULL && (budget == 0ULL || budget > vram_cap_bytes)) {
+        budget = vram_cap_bytes;
+    }
+    if (avail_memory_bytes > 0ULL) {
+        uint64_t safe_avail = (avail_memory_bytes > HENGE_GPU_JETSAM_FLOOR_BYTES)
+            ? (avail_memory_bytes - HENGE_GPU_JETSAM_FLOOR_BYTES)
+            : 0ULL;
+        if (budget > safe_avail) {
+            budget = safe_avail;
+        }
+    }
+    return budget;
 }
 
 /* ===================== Bounded 64 MiB LRU Shader Disk Cache ===================== */

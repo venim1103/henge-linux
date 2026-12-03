@@ -17,7 +17,7 @@ extern "C" {
 #define HENGE_GPU_JETSAM_FLOOR_BYTES           (320ULL * 1024ULL * 1024ULL)
 #define HENGE_GPU_JETSAM_CRITICAL_FLOOR_BYTES  (64ULL * 1024ULL * 1024ULL)
 #define HENGE_GPU_LARGE_ALLOC_THRESHOLD_BYTES  (16ULL * 1024ULL * 1024ULL)
-#define HENGE_SHADER_CACHE_MAX_BYTES           (64ULL * 1024ULL * 1024ULL)
+#define HENGE_SHADER_CACHE_MAX_BYTES           (128ULL * 1024ULL * 1024ULL)
 
 /* Thermal states matching NSProcessInfoThermalState. */
 typedef enum {
@@ -32,6 +32,7 @@ typedef enum {
 
 typedef struct {
     void    *iosurface;        /* IOSurfaceRef on iPhoneOS, non-NULL opaque token in tests */
+    void    *mtl_texture;      /* Optional direct id<MTLTexture> for Venus SET_SCANOUT_BLOB */
     void    *shared_event;     /* Optional bridged MTLSharedEvent pointer */
     uint64_t signal_value;     /* Monotonic MTLSharedEvent value to wait for */
     uint32_t width;
@@ -59,6 +60,13 @@ int henge_gpu_swapchain_publish(HengeGpuSwapchain *sc,
                                 void *shared_event,
                                 uint64_t signal_value,
                                 bool is_srgb);
+int henge_gpu_swapchain_publish_metal_texture(HengeGpuSwapchain *sc,
+                                              void *mtl_texture,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              void *shared_event,
+                                              uint64_t signal_value,
+                                              bool is_srgb);
 int henge_gpu_swapchain_get_front(const HengeGpuSwapchain *sc,
                                   HengeGpuSwapchainSlot *out_slot);
 uint32_t henge_gpu_swapchain_slot_count(const HengeGpuSwapchain *sc);
@@ -76,6 +84,10 @@ bool henge_gpu_check_vram_budget(uint64_t requested_bytes,
                                  uint64_t current_vram_bytes,
                                  uint64_t vram_cap_bytes,
                                  uint64_t avail_memory_bytes);
+/* Clamp host VK_EXT_memory_budget heapBudget to min(vram_cap, max(0, avail - 320 MiB)). */
+uint64_t henge_gpu_clamp_memory_budget(uint64_t reported_budget_bytes,
+                                       uint64_t vram_cap_bytes,
+                                       uint64_t avail_memory_bytes);
 
 /*
  * Bounded 64 MiB LRU shader disk cache (for EGL_ANDROID_blob_cache).

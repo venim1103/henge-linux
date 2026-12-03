@@ -138,6 +138,8 @@ jobs:
         with:
           path: .upstream/WindowsiOS/ios/gpu-deps
           key: ios-arm64-gpu-deps-ios18-${{ runner.os }}-${{ hashFiles('.xcode-version', 'scripts/build_ios_gpu_deps.sh', 'scripts/patch_gpu_deps.py') }}
+          restore-keys: |
+            ios-arm64-gpu-deps-ios18-${{ runner.os }}-
       - name: Build or validate iOS static dependencies (base + 3D GPU stack)
         run: BUILD_GPU_DEPS=1 IOS_MIN_VERSION=18.0 bash scripts/build_ios_deps.sh
       - name: Save cached iOS static 3D GPU dependencies immediately

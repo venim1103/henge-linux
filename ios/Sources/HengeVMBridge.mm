@@ -176,6 +176,14 @@ static void henge_on_vm_exit(int reason) {
 #endif
 }
 
+- (BOOL)isVenusVulkanActive {
+    return _running &&
+           _vmCreated &&
+           (_gpuConfig.mode == HENGE_GPU_BACKEND_VENUS_VK ||
+            _gpuConfig.mode == HENGE_GPU_BACKEND_HYBRID_3D) &&
+           henge_venus_has_vulkan_runtime();
+}
+
 - (BOOL)hasSavedBackgroundSnapshot {
     NSURL *docsURL = [self documentsDirectoryURL];
     NSURL *archDir = [[docsURL URLByAppendingPathComponent:@"Machines" isDirectory:YES]
@@ -672,16 +680,25 @@ static void henge_on_vm_exit(int reason) {
     henge_gpu_telemetry_set_target_refresh_hz(_targetRefreshHz);
     [self syncThermalStateFromProcessInfo];
 
-    HengeGpuBackendMode mode = (gpuBackend == 1)
-        ? HENGE_GPU_BACKEND_VIRGL_3D
-        : HENGE_GPU_BACKEND_GOP_2D;
-    uint32_t defaultVram = (mode == HENGE_GPU_BACKEND_VIRGL_3D)
+    HengeGpuBackendMode mode = HENGE_GPU_BACKEND_GOP_2D;
+    if (gpuBackend == 1) {
+        mode = HENGE_GPU_BACKEND_VIRGL_3D;
+    } else if (gpuBackend == 3) {
+        mode = HENGE_GPU_BACKEND_HYBRID_3D;
+    } else if (gpuBackend == 4) {
+        mode = HENGE_GPU_BACKEND_VENUS_VK;
+    }
+    bool is3DOrVk = (mode == HENGE_GPU_BACKEND_VIRGL_3D ||
+                     mode == HENGE_GPU_BACKEND_HYBRID_3D ||
+                     mode == HENGE_GPU_BACKEND_VENUS_VK);
+    uint32_t defaultVram = is3DOrVk
         ? henge_gpu_default_vram_cap_mib(NSProcessInfo.processInfo.physicalMemory, henge_available_memory_bytes())
         : 128U;
     uint32_t vramMiB = (_configuredVramCapMiB >= 64U && _configuredVramCapMiB <= 2048U)
         ? _configuredVramCapMiB
         : defaultVram;
     henge_virtio_gpu_init_config(mode, vramMiB, &_gpuConfig);
+    henge_venus_set_vram_cap_bytes((uint64_t)vramMiB * 1024ULL * 1024ULL);
 
     NSURL *docsURL = [self documentsDirectoryURL];
     NSURL *machineDir = [NSURL fileURLWithPath:machineDirPath isDirectory:YES];
@@ -881,7 +898,7 @@ static void henge_on_vm_exit(int reason) {
     (void)enableAcpiSpcr;
 #endif
 #if defined(HENGE_WINVM_HAS_V3_GPU)
-    cfg.enable_virtio_gpu = (gpuBackend == 1 || gpuBackend == 2) ? 1 : 0;
+    cfg.enable_virtio_gpu = (gpuBackend == 1 || gpuBackend == 2 || gpuBackend == 3 || gpuBackend == 4) ? 1 : 0;
 #endif
 #if defined(HENGE_WINVM_HAS_V5_GPU_CONFIG)
     cfg.gpu_backend_mode = (int)mode;
@@ -930,6 +947,14 @@ static void henge_on_vm_exit(int reason) {
     NSString *gpuLabel = @"2D GOP";
     if (gpuBackend == 2) {
         gpuLabel = @"VirtIO-GPU 2D KMS";
+    } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_HYBRID_3D) {
+        gpuLabel = henge_venus_has_vulkan_runtime()
+            ? @"Hybrid VirGL + Venus VK"
+            : @"VirGL 3D (Venus staged)";
+    } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_VENUS_VK) {
+        gpuLabel = henge_venus_has_vulkan_runtime()
+            ? @"Venus Vulkan + Zink"
+            : @"VirtIO-GPU 1.2 (Venus staged)";
     } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_VIRGL_3D) {
         gpuLabel = henge_virtio_gpu_has_virglrenderer()
             ? @"VirGL 3D"

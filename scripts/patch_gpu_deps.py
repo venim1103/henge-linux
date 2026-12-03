@@ -489,6 +489,65 @@ def patch_virgl(virgl_root: Path) -> None:
         if modified:
             rend_file.write_text(rtxt, encoding="utf-8")
 
+    # 5. iOS 8 MiB stack size for virglrenderer/Venus C11 thrd_create threads:
+    #    iOS secondary pthreads default to 512 KiB, which overflows inside SPIRV-Cross /
+    #    Venus protocol decoders. Use a strict ISO C11 static inline helper (virglrenderer
+    #    compiles with -Werror=pedantic, so GNU statement expressions are forbidden).
+    for thrd_hdr in virgl_root.rglob("threads_posix.h"):
+        ttxt = thrd_hdr.read_text(encoding="utf-8")
+        if "HENGE_IOS_THRD_STACK_8M" in ttxt:
+            continue
+        old_pc = "pthread_create(thr, NULL, impl_thrd_routine, pack)"
+        m_tc = re.search(r"(?:static\s+inline|inline)\s+int\s+thrd_create\s*\(", ttxt)
+        if old_pc in ttxt and m_tc:
+            helper_fn = (
+                "/* HENGE_IOS_THRD_STACK_8M: 8 MiB stack for iOS secondary Venus/virgl threads */\n"
+                "static inline int henge_pthread_create_8m(pthread_t *thr,\n"
+                "                                          void *(*routine)(void *),\n"
+                "                                          void *arg)\n"
+                "{\n"
+                "    pthread_attr_t attr;\n"
+                "    int rc;\n"
+                "    pthread_attr_init(&attr);\n"
+                "    (void)pthread_attr_setstacksize(&attr, 8u << 20);\n"
+                "    rc = pthread_create(thr, &attr, routine, arg);\n"
+                "    pthread_attr_destroy(&attr);\n"
+                "    return rc;\n"
+                "}\n\n"
+            )
+            ttxt = ttxt[: m_tc.start()] + helper_fn + ttxt[m_tc.start() :]
+            ttxt = ttxt.replace(old_pc, "henge_pthread_create_8m(thr, impl_thrd_routine, pack)", 1)
+            thrd_hdr.write_text(ttxt, encoding="utf-8")
+            print(f"[gpu-patch] {thrd_hdr}: set 8 MiB iOS thread stack in thrd_create() (ISO C11)")
+
+    # 6. iOS Vulkan loader bridge for Venus (when -Dvulkan-dload=true):
+    #    Redirect Linux libvulkan.so.1 -> @rpath/MoltenVK.framework/MoltenVK and route
+    #    vkGetInstanceProcAddr resolution through HengeLinux's henge_venus_get_instance_proc_addr()
+    #    so MoltenVK.framework runs under the willResignActive pause gate & memory_budget clamp.
+    for vkr_file in virgl_root.rglob("vkr_*.c"):
+        vtxt = vkr_file.read_text(encoding="utf-8")
+        if "HENGE_IOS_VK_LOADER" not in vtxt and ("libvulkan.so.1" in vtxt or "libvulkan.1.dylib" in vtxt):
+            vorig = vtxt
+            vtxt = (
+                "/* HENGE_IOS_VK_LOADER */\n"
+                "#if defined(__APPLE__)\n"
+                "#include <TargetConditionals.h>\n"
+                "#if TARGET_OS_IPHONE\n"
+                "extern void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void);\n"
+                "#endif\n"
+                "#endif\n"
+            ) + vtxt
+            vtxt = vtxt.replace('"libvulkan.so.1"', '"@rpath/MoltenVK.framework/MoltenVK"')
+            vtxt = vtxt.replace('"libvulkan.1.dylib"', '"@rpath/MoltenVK.framework/MoltenVK"')
+            vtxt = re.sub(
+                r'dlsym\s*\([^,]+,\s*"vkGetInstanceProcAddr"\s*\)',
+                "(PFN_vkGetInstanceProcAddr)henge_venus_get_instance_proc_addr",
+                vtxt,
+            )
+            if vtxt != vorig:
+                vkr_file.write_text(vtxt, encoding="utf-8")
+                print(f"[gpu-patch] {vkr_file}: wired iOS MoltenVK loader & henge_venus_get_instance_proc_addr")
+
 
 def main() -> int:
     if len(sys.argv) < 3:

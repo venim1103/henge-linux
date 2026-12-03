@@ -13,6 +13,8 @@ enum GpuDisplayBackend: String, CaseIterable, Identifiable {
     case gop2D = "2D UEFI GOP (Metal)"
     case virtioGpu2D = "2D VirtIO-GPU KMS (EDID + Metal)"
     case virgl3D = "3D VirtIO-GPU VirGL (ANGLE Metal)"
+    case hybrid3D = "Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)"
+    case venusVulkan = "Venus Vulkan + Zink (Compute / GL 3.3+)"
 
     var id: String { rawValue }
 
@@ -21,6 +23,8 @@ enum GpuDisplayBackend: String, CaseIterable, Identifiable {
         case .gop2D: return 0
         case .virgl3D: return 1
         case .virtioGpu2D: return 2
+        case .hybrid3D: return 3
+        case .venusVulkan: return 4
         }
     }
 
@@ -28,6 +32,8 @@ enum GpuDisplayBackend: String, CaseIterable, Identifiable {
         switch modeCode {
         case 1: return .virgl3D
         case 2: return .virtioGpu2D
+        case 3: return .hybrid3D
+        case 4: return .venusVulkan
         default: return .gop2D
         }
     }
