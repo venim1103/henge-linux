@@ -1816,9 +1816,16 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(henge_virtio_gpu_set_blob_host_ptr(vgpu, 77U, blob_mem, sizeof(blob_mem)) == 0);
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 0U, &spx, &sw, &sh, &sstride) == 0);
     HENGE_CHECK(spx == blob_mem + 4096U && sw == 64U && sh == 64U && sstride == 256U);
-    /* Binding the same blob to scanout 1 with a different offset0 must not clobber scanout 0. */
+    /* Non-BGRA linear blob formats must be rejected rather than displayed with swapped R/B channels. */
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 8192U) ==
+        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, 256U, 0U) ==
+        HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
+        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM, 256U, 0U) ==
+        HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
+    /* Binding the same blob to scanout 1 with BGRX8 and a different offset0 must not clobber scanout 0. */
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
+        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, 256U, 8192U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     const uint8_t *spx0 = NULL, *spx1 = NULL;
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 0U, &spx0, &sw, &sh, &sstride) == 0);
