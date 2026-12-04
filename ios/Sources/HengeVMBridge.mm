@@ -181,7 +181,7 @@ static void henge_on_vm_exit(int reason) {
            _vmCreated &&
            (_gpuConfig.mode == HENGE_GPU_BACKEND_VENUS_VK ||
             _gpuConfig.mode == HENGE_GPU_BACKEND_HYBRID_3D) &&
-           henge_venus_has_vulkan_runtime();
+           henge_virgl_active_worker_is_venus_active();
 }
 
 - (BOOL)hasSavedBackgroundSnapshot {

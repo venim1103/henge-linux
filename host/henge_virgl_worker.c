@@ -2822,6 +2822,14 @@ void henge_virgl_notify_active_memory_pressure(void) {
     pthread_mutex_unlock(&g_active_worker_mu);
 }
 
+bool henge_virgl_active_worker_is_venus_active(void) {
+    pthread_mutex_lock(&g_active_worker_mu);
+    HengeVirglWorker *w = g_active_worker;
+    bool active = (w != NULL) && henge_virgl_worker_is_venus_active(w);
+    pthread_mutex_unlock(&g_active_worker_mu);
+    return active;
+}
+
 /* ===================== Multi-Threaded Venus Lifecycle Gate & Vulkan Loader ===================== */
 
 static pthread_mutex_t      g_venus_pause_mu = PTHREAD_MUTEX_INITIALIZER;

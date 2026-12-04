@@ -194,6 +194,7 @@ void henge_virgl_register_active_worker(HengeVirglWorker *worker);
 void henge_virgl_unregister_active_worker(HengeVirglWorker *worker);
 void henge_virgl_drain_active_worker(uint32_t timeout_ms);
 void henge_virgl_notify_active_memory_pressure(void);
+bool henge_virgl_active_worker_is_venus_active(void);
 
 /*
  * Multi-threaded Venus Vulkan lifecycle submission gate & VRAM budget control:

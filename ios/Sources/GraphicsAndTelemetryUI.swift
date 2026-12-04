@@ -487,7 +487,10 @@ struct LivePerformanceHUDPill: View {
         case 2:
             return "2D KMS"
         case 3:
-            return HengeVMBridge.shared.isVenusVulkanActive ? "Hybrid VK" : "VirGL 3D"
+            if HengeVMBridge.shared.isVenusVulkanActive {
+                return "Hybrid VK"
+            }
+            return HengeVMBridge.shared.isVirgl3DActive ? "VirGL 3D" : "2D KMS"
         case 4:
             return HengeVMBridge.shared.isVenusVulkanActive ? "Venus VK" : "2D KMS"
         default:
