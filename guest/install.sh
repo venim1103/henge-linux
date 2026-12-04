@@ -560,10 +560,13 @@ if [ -d /etc/udev/rules.d ] || command -v udevadm >/dev/null 2>&1; then
     cat <<'UEOF' > /etc/udev/rules.d/72-henge-fbdev-seat.rules
 # Ensure systemd-logind marks seat0 CanGraphical=yes on UEFI GOP (/dev/fb0 without /dev/dri/card0)
 SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", TAG+="seat", TAG+="master-of-seat"
+# Grant active seat users non-root access to /dev/dri/renderD* (VirtIO-GPU VirGL & Venus Vulkan)
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", TAG+="uaccess"
 UEOF
     if command -v udevadm >/dev/null 2>&1; then
         udevadm control --reload-rules >/dev/null 2>&1 || true
         udevadm trigger --subsystem-match=graphics >/dev/null 2>&1 || true
+        udevadm trigger --subsystem-match=drm >/dev/null 2>&1 || true
     fi
 fi
 
@@ -702,12 +705,15 @@ if [ -d /etc/udev/rules.d ] || [ "$INIT_SYS" = "systemd" ]; then
     cat <<'EOF' > /etc/udev/rules.d/72-henge-fbdev-seat.rules
 # Allow display managers (SDDM/LightDM) to start Xorg on fbdev-only 2D UEFI GOP boots
 SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", TAG+="seat", TAG+="master-of-seat"
+# Grant active seat users non-root access to /dev/dri/renderD* (VirtIO-GPU VirGL & Venus Vulkan)
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", TAG+="uaccess"
 EOF
     if command -v udevadm >/dev/null 2>&1; then
         udevadm control --reload-rules >/dev/null 2>&1 || true
         udevadm trigger --subsystem-match=graphics >/dev/null 2>&1 || true
+        udevadm trigger --subsystem-match=drm >/dev/null 2>&1 || true
     fi
-    printf '[henge-install] Installed /etc/udev/rules.d/72-henge-fbdev-seat.rules (CanGraphical=yes on UEFI GOP).\n'
+    printf '[henge-install] Installed /etc/udev/rules.d/72-henge-fbdev-seat.rules (CanGraphical=yes + renderD uaccess).\n'
 fi
 
 if [ "$INIT_SYS" = "systemd" ]; then

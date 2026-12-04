@@ -1263,6 +1263,14 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                                         capset_id, max_size, caps_mod ? 1 : 0, glsl_lvl, bset,
                                         max_rt, max_smp, max_so, max_tbo, orig_dual, new_dual, orig_ubos, new_ubos);
                             }
+                        } else if (max_size >= 20U) {
+                            uint32_t wire_fmt = read_le32(heap_resp + 24U + 0U);
+                            uint32_t vk_xml = read_le32(heap_resp + 24U + 4U);
+                            uint32_t cmd_ser = read_le32(heap_resp + 24U + 8U);
+                            uint32_t venus_proto = read_le32(heap_resp + 24U + 12U);
+                            uint32_t blob0 = read_le32(heap_resp + 24U + 16U);
+                            fprintf(stderr, "virgl-worker: capset=4 (venus) size=%u wire_fmt=%u vk_xml=0x%x cmd_ser=%u proto=%u blob0=%u\n",
+                                    max_size, wire_fmt, vk_xml, cmd_ser, venus_proto, blob0);
                         }
 #endif
                     }
@@ -1315,6 +1323,8 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 ctx_rc = virgl_renderer_context_create(node->ctx_id, nlen, debug_name);
 #endif
                 if (ctx_rc != 0) {
+                    fprintf(stderr, "virgl-worker: CTX_CREATE failed (ctx=%u init=0x%x name=%s rc=%d)\n",
+                            node->ctx_id, context_init, debug_name, ctx_rc);
                     (void)henge_virtio_gpu_process_ctrl(
                         w->gpu, HENGE_VIRTIO_GPU_CMD_CTX_DESTROY, node->ctx_id, 0U, 0U, 0U, 0U, 0U, NULL, 0U);
                     resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
@@ -1578,6 +1588,12 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                             free(iovs);
                         }
                     } else {
+                        if (w->logged_c3d < 8U) {
+                            w->logged_c3d++;
+                            fprintf(stderr, "virgl-worker: CREATE_BLOB failed (res=%u ctx=%u mem=%u flags=0x%x blob_id=%llu size=%llu rc=%d)\n",
+                                    res_id, node->ctx_id, blob_mem, blob_flags,
+                                    (unsigned long long)blob_id, (unsigned long long)size, brc);
+                        }
                         free(iovs);
                         (void)henge_virtio_gpu_process_ctrl(
                             w->gpu, HENGE_VIRTIO_GPU_CMD_RESOURCE_UNREF, 0U, res_id, 0U, 0U, 0U, 0U, NULL, 0U);
@@ -2079,6 +2095,15 @@ static void *virgl_worker_thread_main(void *arg) {
         w->virgl_cbs.version = 1;
 #endif
         w->virgl_cbs.write_fence = virgl_cb_write_fence;
+
+        /* Ensure virglrenderer/Venus os_create_anonymous_file() uses writable iOS container TMPDIR. */
+        const char *xdg_dir = getenv("XDG_RUNTIME_DIR");
+        if (xdg_dir == NULL || xdg_dir[0] == '\0') {
+            const char *tmp_dir = getenv("TMPDIR");
+            if (tmp_dir != NULL && tmp_dir[0] != '\0') {
+                (void)setenv("XDG_RUNTIME_DIR", tmp_dir, 0);
+            }
+        }
 
         /* Keep all virglrenderer + ANGLE Metal GL calls strictly single-threaded on virgl_thread
          * (VIRGL_RENDERER_THREAD_SYNC spawns a second thread that collides on EGLSurface). */

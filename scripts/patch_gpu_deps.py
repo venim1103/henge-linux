@@ -659,6 +659,631 @@ def patch_virgl(virgl_root: Path) -> None:
         proxy_file.write_text(ptxt, encoding="utf-8")
         print(f"[gpu-patch] {proxy_file}: added Darwin MSG_CMSG_CLOEXEC -> FD_CLOEXEC recvmsg shim")
 
+    # 9. iOS sandbox anonymous shared-memory file fallback (src/mesa/util/anon_file.c):
+    #    /tmp is unwritable in the iOS app sandbox; fall back to TMPDIR when XDG_RUNTIME_DIR
+    #    is unset so Venus blob_id=0 ring buffers (vkr-shmem) create & mmap cleanly.
+    for anon_file in virgl_root.rglob("anon_file.c"):
+        atxt = anon_file.read_text(encoding="utf-8")
+        if "HENGE_IOS_ANON_TMPDIR" in atxt:
+            continue
+        old_tmp = '   path = getenv("XDG_RUNTIME_DIR");\n   if (!path)\n      path = "/tmp";'
+        new_tmp = (
+            '   /* HENGE_IOS_ANON_TMPDIR: use writable iOS container TMPDIR when XDG_RUNTIME_DIR is unset */\n'
+            '   path = getenv("XDG_RUNTIME_DIR");\n'
+            '   if (!path || !path[0])\n'
+            '      path = getenv("TMPDIR");\n'
+            '   if (!path || !path[0])\n'
+            '      path = "/tmp";'
+        )
+        if old_tmp not in atxt:
+            raise RuntimeError(f"Expected XDG_RUNTIME_DIR fallback not found in {anon_file}")
+        anon_file.write_text(atxt.replace(old_tmp, new_tmp, 1), encoding="utf-8")
+        print(f"[gpu-patch] {anon_file}: added iOS TMPDIR fallback for os_create_anonymous_file()")
+
+    # 10. Direct in-process host-memory blob plumbing (src/virgl_context.h, src/virgl_resource.{h,c}):
+    #     Allows in-process Venus over MoltenVK (which lacks Linux dma-buf / opaque FD export)
+    #     to hand back a vkMapMemory() host pointer directly without changing enum virgl_resource_fd_type.
+    ctx_h = virgl_root / "src/virgl_context.h"
+    if ctx_h.is_file():
+        ctxt = ctx_h.read_text(encoding="utf-8")
+        if "HENGE_HOST_MEM_BLOB" not in ctxt:
+            old_cb = "   struct virgl_resource_vulkan_info vulkan_info;\n};"
+            new_cb = (
+                "   struct virgl_resource_vulkan_info vulkan_info;\n"
+                "   /* HENGE_HOST_MEM_BLOB: direct host pointer for in-process MoltenVK blobs */\n"
+                "   void *host_mem_ptr;\n"
+                "};"
+            )
+            if old_cb not in ctxt:
+                raise RuntimeError(f"Expected struct virgl_context_blob tail not found in {ctx_h}")
+            ctx_h.write_text(ctxt.replace(old_cb, new_cb, 1), encoding="utf-8")
+            print(f"[gpu-patch] {ctx_h}: added host_mem_ptr to struct virgl_context_blob")
+
+    res_h = virgl_root / "src/virgl_resource.h"
+    if res_h.is_file():
+        rhtxt = res_h.read_text(encoding="utf-8")
+        if "HENGE_HOST_MEM_BLOB" not in rhtxt:
+            old_rm = "   uint64_t map_size;\n   void *mapped;"
+            new_rm = (
+                "   uint64_t map_size;\n"
+                "   void *mapped;\n"
+                "   /* HENGE_HOST_MEM_BLOB: direct host pointer owned by VkDeviceMemory */\n"
+                "   void *host_mem_ptr;"
+            )
+            if old_rm not in rhtxt:
+                raise RuntimeError(f"Expected map_size/mapped fields not found in {res_h}")
+            rhtxt = rhtxt.replace(old_rm, new_rm, 1)
+            old_proto = "virgl_resource_create_from_pipe(uint32_t res_id,\n                                struct pipe_resource *pres,\n                                const struct iovec *iov,\n                                int iov_count);"
+            new_proto = old_proto + (
+                "\n\nstruct virgl_resource *\n"
+                "virgl_resource_create_from_host_mem(uint32_t res_id,\n"
+                "                                    void *host_mem_ptr,\n"
+                "                                    const struct iovec *iov,\n"
+                "                                    int iov_count);"
+            )
+            if old_proto not in rhtxt:
+                raise RuntimeError(f"Expected virgl_resource_create_from_pipe prototype not found in {res_h}")
+            rhtxt = rhtxt.replace(old_proto, new_proto, 1)
+            res_h.write_text(rhtxt, encoding="utf-8")
+            print(f"[gpu-patch] {res_h}: added host_mem_ptr & virgl_resource_create_from_host_mem()")
+
+    res_c = virgl_root / "src/virgl_resource.c"
+    if res_c.is_file():
+        rctxt = res_c.read_text(encoding="utf-8")
+        if "HENGE_HOST_MEM_BLOB" not in rctxt:
+            old_iov_fn = "struct virgl_resource *\nvirgl_resource_create_from_iov("
+            new_hm_fn = (
+                "/* HENGE_HOST_MEM_BLOB */\n"
+                "struct virgl_resource *\n"
+                "virgl_resource_create_from_host_mem(uint32_t res_id,\n"
+                "                                    void *host_mem_ptr,\n"
+                "                                    const struct iovec *iov,\n"
+                "                                    int iov_count)\n"
+                "{\n"
+                "   struct virgl_resource *res;\n"
+                "   if (!host_mem_ptr)\n"
+                "      return NULL;\n"
+                "   res = virgl_resource_create(res_id);\n"
+                "   if (!res)\n"
+                "      return NULL;\n"
+                "   res->host_mem_ptr = host_mem_ptr;\n"
+                "   res->iov = iov;\n"
+                "   res->iov_count = iov_count;\n"
+                "   return res;\n"
+                "}\n\n"
+            ) + old_iov_fn
+            if old_iov_fn not in rctxt:
+                raise RuntimeError(f"Expected virgl_resource_create_from_iov not found in {res_c}")
+            res_c.write_text(rctxt.replace(old_iov_fn, new_hm_fn, 1), encoding="utf-8")
+            print(f"[gpu-patch] {res_c}: added virgl_resource_create_from_host_mem()")
+
+    # 11. MoltenVK in-process vkMapMemory blob export & page-aligned HOST_VISIBLE allocation:
+    vkr_dm_h = virgl_root / "src/venus/vkr_device_memory.h"
+    if vkr_dm_h.is_file():
+        dmh = vkr_dm_h.read_text(encoding="utf-8")
+        if "HENGE_HOST_MEM_BLOB" not in dmh:
+            old_exp = "   bool exported;\n};"
+            new_exp = (
+                "   bool exported;\n"
+                "   /* HENGE_HOST_MEM_BLOB: persistent vkMapMemory pointer on MoltenVK */\n"
+                "   void *mapped_ptr;\n"
+                "};"
+            )
+            if old_exp not in dmh:
+                raise RuntimeError(f"Expected bool exported not found in {vkr_dm_h}")
+            vkr_dm_h.write_text(dmh.replace(old_exp, new_exp, 1), encoding="utf-8")
+            print(f"[gpu-patch] {vkr_dm_h}: added mapped_ptr to struct vkr_device_memory")
+
+    vkr_dm_c = virgl_root / "src/venus/vkr_device_memory.c"
+    if vkr_dm_c.is_file():
+        dmc = vkr_dm_c.read_text(encoding="utf-8")
+        if "HENGE_HOST_MEM_BLOB" not in dmc:
+            old_align = (
+                "         alloc_info->pNext = &local_import_info;\n"
+                "         valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;\n"
+                "      }\n"
+                "   }"
+            )
+            new_align = (
+                "         alloc_info->pNext = &local_import_info;\n"
+                "         valid_fd_types = 1 << VIRGL_RESOURCE_FD_DMABUF;\n"
+                "      } else if (!vkr_find_struct(alloc_info->pNext,\n"
+                "                                  VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)) {\n"
+                "         /* HENGE_HOST_MEM_BLOB: page-align non-dedicated host-visible MoltenVK allocs */\n"
+                "         alloc_info->allocationSize = align(alloc_info->allocationSize, getpagesize());\n"
+                "      }\n"
+                "   }"
+            )
+            if old_align not in dmc:
+                raise RuntimeError(f"Expected host-visible allocation branch not found in {vkr_dm_c}")
+            dmc = dmc.replace(old_align, new_align, 1)
+
+            old_rel = (
+                "void\n"
+                "vkr_device_memory_release(struct vkr_device_memory *mem)\n"
+                "{\n"
+                "   if (mem->gbm_bo)"
+            )
+            new_rel = (
+                "void\n"
+                "vkr_device_memory_release(struct vkr_device_memory *mem)\n"
+                "{\n"
+                "   if (mem->mapped_ptr && mem->device && mem->device->physical_device) {\n"
+                "      PFN_vkUnmapMemory fn_unmap = (PFN_vkUnmapMemory)\n"
+                "         mem->device->physical_device->proc_table.GetDeviceProcAddr(\n"
+                "            mem->device->base.handle.device, \"vkUnmapMemory\");\n"
+                "      if (fn_unmap)\n"
+                "         fn_unmap(mem->device->base.handle.device, mem->base.handle.device_memory);\n"
+                "      mem->mapped_ptr = NULL;\n"
+                "   }\n"
+                "   if (mem->gbm_bo)"
+            )
+            if old_rel not in dmc:
+                raise RuntimeError(f"Expected vkr_device_memory_release not found in {vkr_dm_c}")
+            dmc = dmc.replace(old_rel, new_rel, 1)
+
+            old_not_exp = (
+                "   } else {\n"
+                "      vkr_log(\"mem is not exportable\");\n"
+                "      return false;\n"
+                "   }"
+            )
+            new_not_exp = (
+                "   } else if ((mem->property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {\n"
+                "      /* HENGE_HOST_MEM_BLOB: direct vkMapMemory fallback for in-process MoltenVK */\n"
+                "      PFN_vkMapMemory fn_map = (PFN_vkMapMemory)\n"
+                "         mem->device->physical_device->proc_table.GetDeviceProcAddr(\n"
+                "            mem->device->base.handle.device, \"vkMapMemory\");\n"
+                "      void *mapped_ptr = NULL;\n"
+                "      VkResult map_ret = fn_map\n"
+                "         ? fn_map(mem->device->base.handle.device, mem->base.handle.device_memory,\n"
+                "                  0, VK_WHOLE_SIZE, 0, &mapped_ptr)\n"
+                "         : VK_ERROR_FEATURE_NOT_PRESENT;\n"
+                "      if (map_ret != VK_SUCCESS || !mapped_ptr) {\n"
+                "         vkr_log(\"mem direct vkMapMemory export failed (vk ret %d)\", map_ret);\n"
+                "         return false;\n"
+                "      }\n"
+                "      mem->mapped_ptr = mapped_ptr;\n"
+                "      mem->exported = true;\n"
+                "      *out_blob = (struct virgl_context_blob){\n"
+                "         .type = VIRGL_RESOURCE_FD_INVALID,\n"
+                "         .u.fd = -1,\n"
+                "         .map_info = map_info,\n"
+                "         .host_mem_ptr = mapped_ptr,\n"
+                "      };\n"
+                "      return true;\n"
+                "   } else {\n"
+                "      vkr_log(\"mem is not exportable\");\n"
+                "      return false;\n"
+                "   }"
+            )
+            if old_not_exp not in dmc:
+                raise RuntimeError(f"Expected non-exportable branch not found in {vkr_dm_c}")
+            dmc = dmc.replace(old_not_exp, new_not_exp, 1)
+            vkr_dm_c.write_text(dmc, encoding="utf-8")
+            print(f"[gpu-patch] {vkr_dm_c}: added in-process MoltenVK vkMapMemory blob export")
+
+    vkr_ctx_c = virgl_root / "src/venus/vkr_context.c"
+    if vkr_ctx_c.is_file():
+        vcc = vkr_ctx_c.read_text(encoding="utf-8")
+        if "HENGE_HOST_MEM_BLOB" not in vcc:
+            old_dm_exp = (
+                "   int res_fd = -1;\n"
+                "   if (mem->might_export) {\n"
+                "      res_fd = os_dupfd_cloexec(blob.u.fd);\n"
+                "      if (res_fd < 0) {\n"
+                "         close(blob.u.fd);\n"
+                "         return false;\n"
+                "      }\n"
+                "   }\n"
+                "\n"
+                "   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,\n"
+                "                                             NULL)) {\n"
+                "      if (res_fd >= 0)\n"
+                "         close(res_fd);\n"
+                "      close(blob.u.fd);\n"
+                "      return false;\n"
+                "   }"
+            )
+            new_dm_exp = (
+                "   /* HENGE_HOST_MEM_BLOB: skip fd dup/close for direct host_mem_ptr blobs */\n"
+                "   int res_fd = -1;\n"
+                "   if (mem->might_export && blob.host_mem_ptr == NULL && blob.u.fd >= 0) {\n"
+                "      res_fd = os_dupfd_cloexec(blob.u.fd);\n"
+                "      if (res_fd < 0) {\n"
+                "         close(blob.u.fd);\n"
+                "         return false;\n"
+                "      }\n"
+                "   }\n"
+                "\n"
+                "   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,\n"
+                "                                             NULL)) {\n"
+                "      if (res_fd >= 0)\n"
+                "         close(res_fd);\n"
+                "      if (blob.host_mem_ptr == NULL && blob.u.fd >= 0)\n"
+                "         close(blob.u.fd);\n"
+                "      return false;\n"
+                "   }"
+            )
+            if old_dm_exp not in vcc:
+                raise RuntimeError(f"Expected device_memory export block not found in {vkr_ctx_c}")
+            vkr_ctx_c.write_text(vcc.replace(old_dm_exp, new_dm_exp, 1), encoding="utf-8")
+            print(f"[gpu-patch] {vkr_ctx_c}: guarded fd dup/close for host_mem_ptr blobs")
+
+    # 12. Direct in-process Venus dispatch in virglrenderer 1.2.0 (vkr_renderer.{h,c} + virglrenderer.c):
+    #     Upstream 1.2.0 only initializes Venus via proxy_renderer_init() when VIRGL_RENDERER_RENDER_SERVER
+    #     is set (spawning virgl_render_server via fork/exec, which iOS forbids). Wire VIRGL_RENDERER_VENUS
+    #     directly to vkr_renderer_* in-process without fork/exec or SOCK_SEQPACKET.
+    vkr_ren_h = virgl_root / "src/venus/vkr_renderer.h"
+    if vkr_ren_h.is_file():
+        vrh = vkr_ren_h.read_text(encoding="utf-8")
+        if "HENGE_INPROC_VENUS" not in vrh:
+            old_end = "#endif /* VKR_RENDERER_H */"
+            new_end = (
+                "/* HENGE_INPROC_VENUS */\n"
+                "struct virgl_context_blob;\n"
+                "bool\n"
+                "vkr_renderer_create_resource_blob(uint32_t ctx_id,\n"
+                "                                  uint32_t res_id,\n"
+                "                                  uint64_t blob_id,\n"
+                "                                  uint64_t blob_size,\n"
+                "                                  uint32_t blob_flags,\n"
+                "                                  struct virgl_context_blob *out_blob);\n"
+                "bool\n"
+                "vkr_renderer_attach_resource(uint32_t ctx_id,\n"
+                "                             uint32_t res_id,\n"
+                "                             enum virgl_resource_fd_type fd_type,\n"
+                "                             int fd,\n"
+                "                             uint64_t size);\n\n"
+                "#endif /* VKR_RENDERER_H */"
+            )
+            if old_end not in vrh:
+                raise RuntimeError(f"Expected VKR_RENDERER_H footer not found in {vkr_ren_h}")
+            vkr_ren_h.write_text(vrh.replace(old_end, new_end, 1), encoding="utf-8")
+            print(f"[gpu-patch] {vkr_ren_h}: declared in-process blob/attach helpers")
+
+    vkr_ren_c = virgl_root / "src/venus/vkr_renderer.c"
+    if vkr_ren_c.is_file():
+        vrc = vkr_ren_c.read_text(encoding="utf-8")
+        if "HENGE_INPROC_VENUS" not in vrc:
+            old_log = "   vkr_debug_init();\n   virgl_log_set_handler(cbs->debug_logger, NULL, NULL);"
+            new_log = (
+                "   vkr_debug_init();\n"
+                "   /* HENGE_INPROC_VENUS: preserve default/host stderr logger when debug_logger is NULL */\n"
+                "   if (cbs && cbs->debug_logger)\n"
+                "      virgl_log_set_handler(cbs->debug_logger, NULL, NULL);"
+            )
+            if old_log not in vrc:
+                raise RuntimeError(f"Expected virgl_log_set_handler line not found in {vkr_ren_c}")
+            vrc = vrc.replace(old_log, new_log, 1)
+
+            inproc_helpers = (
+                "\n/* HENGE_INPROC_VENUS */\n"
+                "bool\n"
+                "vkr_renderer_create_resource_blob(uint32_t ctx_id,\n"
+                "                                  uint32_t res_id,\n"
+                "                                  uint64_t blob_id,\n"
+                "                                  uint64_t blob_size,\n"
+                "                                  uint32_t blob_flags,\n"
+                "                                  struct virgl_context_blob *out_blob)\n"
+                "{\n"
+                "   TRACE_FUNC();\n"
+                "   if (!res_id || !blob_size || !out_blob)\n"
+                "      return false;\n"
+                "   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);\n"
+                "   if (!ctx)\n"
+                "      return false;\n"
+                "   return vkr_context_create_resource(ctx, res_id, blob_id, blob_size, blob_flags, out_blob);\n"
+                "}\n\n"
+                "bool\n"
+                "vkr_renderer_attach_resource(uint32_t ctx_id,\n"
+                "                             uint32_t res_id,\n"
+                "                             enum virgl_resource_fd_type fd_type,\n"
+                "                             int fd,\n"
+                "                             uint64_t size)\n"
+                "{\n"
+                "   TRACE_FUNC();\n"
+                "   struct vkr_context *ctx = vkr_renderer_lookup_context(ctx_id);\n"
+                "   if (!ctx)\n"
+                "      return false;\n"
+                "   if (vkr_context_get_resource(ctx, res_id))\n"
+                "      return true;\n"
+                "   if (fd < 0 || size == 0)\n"
+                "      return true;\n"
+                "   if (fd_type == VIRGL_RESOURCE_FD_SHM ||\n"
+                "       fd_type == VIRGL_RESOURCE_FD_DMABUF ||\n"
+                "       fd_type == VIRGL_RESOURCE_FD_OPAQUE) {\n"
+                "      return vkr_context_import_resource(ctx, res_id, fd_type, fd, size);\n"
+                "   }\n"
+                "   return true;\n"
+                "}\n"
+            )
+            vrc = vrc + inproc_helpers
+            vkr_ren_c.write_text(vrc, encoding="utf-8")
+            print(f"[gpu-patch] {vkr_ren_c}: preserved stderr logger & added in-process blob/attach helpers")
+
+    virgl_c = virgl_root / "src/virglrenderer.c"
+    if virgl_c.is_file():
+        vc = virgl_c.read_text(encoding="utf-8")
+        if "HENGE_INPROC_VENUS" not in vc:
+            old_inc = '#include "proxy/proxy_renderer.h"'
+            new_inc = (
+                '#include "proxy/proxy_renderer.h"\n'
+                '#ifdef ENABLE_VENUS\n'
+                '#include "venus/vkr_renderer.h"\n'
+                '#endif'
+            )
+            if old_inc not in vc:
+                raise RuntimeError(f"Expected proxy_renderer.h include not found in {virgl_c}")
+            vc = vc.replace(old_inc, new_inc, 1)
+
+            old_gs = "   bool proxy_initialized;"
+            new_gs = "   bool proxy_initialized;\n   bool vkr_initialized;"
+            if old_gs not in vc:
+                raise RuntimeError(f"Expected proxy_initialized in global_state not found in {virgl_c}")
+            vc = vc.replace(old_gs, new_gs, 1)
+
+            old_fill = (
+                "   case VIRTGPU_DRM_CAPSET_VENUS:\n"
+                "      if (state.proxy_initialized)\n"
+                "         proxy_get_capset(set, caps);\n"
+                "      break;"
+            )
+            new_fill = (
+                "   case VIRTGPU_DRM_CAPSET_VENUS:\n"
+                "      if (state.proxy_initialized)\n"
+                "         proxy_get_capset(set, caps);\n"
+                "#ifdef ENABLE_VENUS\n"
+                "      else if (state.vkr_initialized)\n"
+                "         vkr_get_capset(caps, (uint32_t)state.flags);\n"
+                "#endif\n"
+                "      break;"
+            )
+            if old_fill not in vc:
+                raise RuntimeError(f"Expected VIRTGPU_DRM_CAPSET_VENUS fill_caps not found in {virgl_c}")
+            vc = vc.replace(old_fill, new_fill, 1)
+
+            inproc_ctx_impl = (
+                "/* HENGE_INPROC_VENUS: direct in-process virgl_context wrapper around vkr_renderer */\n"
+                "#ifdef ENABLE_VENUS\n"
+                "static void henge_vkr_retire_fence(uint32_t ctx_id, uint32_t ring_idx, uint64_t fence_id)\n"
+                "{\n"
+                "   if (state.cbs && state.cbs->version >= 3 && state.cbs->write_context_fence)\n"
+                "      state.cbs->write_context_fence(state.cookie, ctx_id, ring_idx, fence_id);\n"
+                "}\n\n"
+                "static const struct vkr_renderer_callbacks henge_vkr_cbs = {\n"
+                "   .debug_logger = NULL,\n"
+                "   .retire_fence = henge_vkr_retire_fence,\n"
+                "};\n\n"
+                "static void henge_vkr_ctx_destroy(struct virgl_context *ctx)\n"
+                "{\n"
+                "   vkr_renderer_destroy_context(ctx->ctx_id);\n"
+                "   free(ctx);\n"
+                "}\n\n"
+                "static void henge_vkr_ctx_attach_resource(struct virgl_context *ctx,\n"
+                "                                          struct virgl_resource *res)\n"
+                "{\n"
+                "   if (!res)\n"
+                "      return;\n"
+                "   (void)vkr_renderer_attach_resource(ctx->ctx_id, res->res_id,\n"
+                "                                      res->fd_type, res->fd, res->map_size);\n"
+                "}\n\n"
+                "static void henge_vkr_ctx_detach_resource(struct virgl_context *ctx,\n"
+                "                                          struct virgl_resource *res)\n"
+                "{\n"
+                "   if (!res)\n"
+                "      return;\n"
+                "   vkr_renderer_destroy_resource(ctx->ctx_id, res->res_id);\n"
+                "}\n\n"
+                "static int henge_vkr_ctx_transfer_3d(UNUSED struct virgl_context *ctx,\n"
+                "                                     UNUSED struct virgl_resource *res,\n"
+                "                                     UNUSED const struct vrend_transfer_info *info,\n"
+                "                                     UNUSED int transfer_mode)\n"
+                "{\n"
+                "   return EINVAL;\n"
+                "}\n\n"
+                "static int henge_vkr_ctx_get_blob(struct virgl_context *ctx,\n"
+                "                                  uint32_t res_id,\n"
+                "                                  uint64_t blob_id,\n"
+                "                                  uint64_t blob_size,\n"
+                "                                  uint32_t blob_flags,\n"
+                "                                  struct virgl_context_blob *blob)\n"
+                "{\n"
+                "   memset(blob, 0, sizeof(*blob));\n"
+                "   blob->type = VIRGL_RESOURCE_FD_INVALID;\n"
+                "   blob->u.fd = -1;\n"
+                "   return vkr_renderer_create_resource_blob(ctx->ctx_id, res_id, blob_id,\n"
+                "                                            blob_size, blob_flags, blob)\n"
+                "          ? 0 : -EINVAL;\n"
+                "}\n\n"
+                "static int henge_vkr_ctx_submit_cmd(struct virgl_context *ctx,\n"
+                "                                    const void *buffer,\n"
+                "                                    size_t size)\n"
+                "{\n"
+                "   return vkr_renderer_submit_cmd(ctx->ctx_id, (void *)buffer, (uint32_t)size) ? 0 : EINVAL;\n"
+                "}\n\n"
+                "static int henge_vkr_ctx_get_fencing_fd(UNUSED struct virgl_context *ctx)\n"
+                "{\n"
+                "   return -1;\n"
+                "}\n\n"
+                "static void henge_vkr_ctx_retire_fences(UNUSED struct virgl_context *ctx)\n"
+                "{\n"
+                "   /* Fences retire asynchronously on vkr_ring threads via henge_vkr_retire_fence. */\n"
+                "}\n\n"
+                "static int henge_vkr_ctx_submit_fence(struct virgl_context *ctx,\n"
+                "                                      uint32_t flags,\n"
+                "                                      uint32_t ring_idx,\n"
+                "                                      uint64_t fence_id)\n"
+                "{\n"
+                "   return vkr_renderer_submit_fence(ctx->ctx_id, flags, ring_idx, fence_id) ? 0 : EINVAL;\n"
+                "}\n\n"
+                "static struct virgl_context *henge_vkr_context_create(uint32_t ctx_id,\n"
+                "                                                      uint32_t ctx_flags,\n"
+                "                                                      uint32_t nlen,\n"
+                "                                                      const char *name)\n"
+                "{\n"
+                "   if (!vkr_renderer_create_context(ctx_id, ctx_flags, nlen, name))\n"
+                "      return NULL;\n"
+                "   struct virgl_context *ctx = calloc(1, sizeof(*ctx));\n"
+                "   if (!ctx) {\n"
+                "      vkr_renderer_destroy_context(ctx_id);\n"
+                "      return NULL;\n"
+                "   }\n"
+                "   ctx->ctx_id = ctx_id;\n"
+                "   ctx->destroy = henge_vkr_ctx_destroy;\n"
+                "   ctx->attach_resource = henge_vkr_ctx_attach_resource;\n"
+                "   ctx->detach_resource = henge_vkr_ctx_detach_resource;\n"
+                "   ctx->transfer_3d = henge_vkr_ctx_transfer_3d;\n"
+                "   ctx->get_blob = henge_vkr_ctx_get_blob;\n"
+                "   ctx->submit_cmd = henge_vkr_ctx_submit_cmd;\n"
+                "   ctx->get_fencing_fd = henge_vkr_ctx_get_fencing_fd;\n"
+                "   ctx->retire_fences = henge_vkr_ctx_retire_fences;\n"
+                "   ctx->submit_fence = henge_vkr_ctx_submit_fence;\n"
+                "   return ctx;\n"
+                "}\n"
+                "#endif\n\n"
+            )
+            old_ccf_sig = "int virgl_renderer_context_create_with_flags("
+            if old_ccf_sig not in vc:
+                raise RuntimeError(f"Expected virgl_renderer_context_create_with_flags not found in {virgl_c}")
+            vc = vc.replace(old_ccf_sig, inproc_ctx_impl + old_ccf_sig, 1)
+
+            old_ctx_venus = (
+                "   case VIRTGPU_DRM_CAPSET_VENUS:\n"
+                "      if (!state.proxy_initialized)\n"
+                "         return EINVAL;\n"
+                "      ctx = proxy_context_create(ctx_id, ctx_flags, nlen, name);\n"
+                "      break;"
+            )
+            new_ctx_venus = (
+                "   case VIRTGPU_DRM_CAPSET_VENUS:\n"
+                "      if (state.proxy_initialized) {\n"
+                "         ctx = proxy_context_create(ctx_id, ctx_flags, nlen, name);\n"
+                "#ifdef ENABLE_VENUS\n"
+                "      } else if (state.vkr_initialized) {\n"
+                "         ctx = henge_vkr_context_create(ctx_id, ctx_flags, nlen, name);\n"
+                "#endif\n"
+                "      } else {\n"
+                "         return EINVAL;\n"
+                "      }\n"
+                "      break;"
+            )
+            if old_ctx_venus not in vc:
+                raise RuntimeError(f"Expected VIRTGPU_DRM_CAPSET_VENUS context_create not found in {virgl_c}")
+            vc = vc.replace(old_ctx_venus, new_ctx_venus, 1)
+
+            old_get_cap = (
+                "   case VIRTGPU_DRM_CAPSET_VENUS:\n"
+                "      *max_ver = 0;\n"
+                "      *max_size = proxy_get_capset(cap_set, NULL);\n"
+                "      break;"
+            )
+            new_get_cap = (
+                "   case VIRTGPU_DRM_CAPSET_VENUS:\n"
+                "      *max_ver = 0;\n"
+                "#ifdef ENABLE_VENUS\n"
+                "      *max_size = (uint32_t)vkr_get_capset(NULL, (uint32_t)state.flags);\n"
+                "#else\n"
+                "      *max_size = proxy_get_capset(cap_set, NULL);\n"
+                "#endif\n"
+                "      break;"
+            )
+            if old_get_cap not in vc:
+                raise RuntimeError(f"Expected VIRTGPU_DRM_CAPSET_VENUS get_cap_set not found in {virgl_c}")
+            vc = vc.replace(old_get_cap, new_get_cap, 1)
+
+            old_cleanup = (
+                "   if (state.proxy_initialized)\n"
+                "      proxy_renderer_fini();"
+            )
+            new_cleanup = (
+                "   if (state.proxy_initialized)\n"
+                "      proxy_renderer_fini();\n"
+                "#ifdef ENABLE_VENUS\n"
+                "   if (state.vkr_initialized)\n"
+                "      vkr_renderer_fini();\n"
+                "#endif"
+            )
+            if old_cleanup not in vc:
+                raise RuntimeError(f"Expected proxy_renderer_fini not found in {virgl_c}")
+            vc = vc.replace(old_cleanup, new_cleanup, 1)
+
+            old_init = (
+                "   if (!state.proxy_initialized && (flags & VIRGL_RENDERER_RENDER_SERVER)) {\n"
+                "      ret = proxy_renderer_init(&proxy_cbs, flags | VIRGL_RENDERER_NO_VIRGL);\n"
+                "      if (ret) {\n"
+                "         virgl_error(\"failed to initialize venus renderer\");\n"
+                "         goto fail;\n"
+                "      }\n"
+                "      state.proxy_initialized = true;\n"
+                "   }"
+            )
+            new_init = (
+                old_init + "\n"
+                "#ifdef ENABLE_VENUS\n"
+                "   if (!state.proxy_initialized && !state.vkr_initialized &&\n"
+                "       (flags & VIRGL_RENDERER_VENUS)) {\n"
+                "      if (!vkr_renderer_init(VKR_RENDERER_THREAD_SYNC | VKR_RENDERER_ASYNC_FENCE_CB,\n"
+                "                             &henge_vkr_cbs)) {\n"
+                "         virgl_error(\"failed to initialize in-process venus renderer\");\n"
+                "         ret = -1;\n"
+                "         goto fail;\n"
+                "      }\n"
+                "      state.vkr_initialized = true;\n"
+                "   }\n"
+                "#endif"
+            )
+            if old_init not in vc:
+                raise RuntimeError(f"Expected proxy_renderer_init not found in {virgl_c}")
+            vc = vc.replace(old_init, new_init, 1)
+
+            old_blob_branch = "   if (blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE) {"
+            new_blob_branch = (
+                "   if (blob.host_mem_ptr != NULL) {\n"
+                "      res = virgl_resource_create_from_host_mem(args->res_handle,\n"
+                "                                                blob.host_mem_ptr,\n"
+                "                                                args->iovecs,\n"
+                "                                                args->num_iovs);\n"
+                "      if (!res)\n"
+                "         return -ENOMEM;\n"
+                "   } else if (blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE) {"
+            )
+            if old_blob_branch not in vc:
+                raise RuntimeError(f"Expected blob.type == VIRGL_RESOURCE_OPAQUE_HANDLE not found in {virgl_c}")
+            vc = vc.replace(old_blob_branch, new_blob_branch, 1)
+
+            old_map_branch = (
+                "   if (res->pipe_resource) {\n"
+                "      ret = vrend_renderer_resource_map(res->pipe_resource, &map, &map_size);"
+            )
+            new_map_branch = (
+                "   if (res->host_mem_ptr) {\n"
+                "      map = res->host_mem_ptr;\n"
+                "      map_size = res->map_size;\n"
+                "   } else if (res->pipe_resource) {\n"
+                "      ret = vrend_renderer_resource_map(res->pipe_resource, &map, &map_size);"
+            )
+            if old_map_branch not in vc:
+                raise RuntimeError(f"Expected resource_map pipe_resource branch not found in {virgl_c}")
+            vc = vc.replace(old_map_branch, new_map_branch, 1)
+
+            old_unmap_branch = (
+                "   if (res->pipe_resource) {\n"
+                "      ret = vrend_renderer_resource_unmap(res->pipe_resource);"
+            )
+            new_unmap_branch = (
+                "   if (res->host_mem_ptr) {\n"
+                "      ret = 0;\n"
+                "   } else if (res->pipe_resource) {\n"
+                "      ret = vrend_renderer_resource_unmap(res->pipe_resource);"
+            )
+            if old_unmap_branch not in vc:
+                raise RuntimeError(f"Expected resource_unmap pipe_resource branch not found in {virgl_c}")
+            vc = vc.replace(old_unmap_branch, new_unmap_branch, 1)
+
+            virgl_c.write_text(vc, encoding="utf-8")
+            print(f"[gpu-patch] {virgl_c}: wired direct in-process Venus (vkr_renderer) & host_mem_ptr blob map")
+
 
 def main() -> int:
     if len(sys.argv) < 3:
