@@ -1304,9 +1304,11 @@ static void test_virgl_async_worker(void) {
     HENGE_CHECK(henge_virtio_gpu_active_contexts(gpu) == 1U);
     HENGE_CHECK(henge_virtio_gpu_context_attached_resources(gpu, 7U) == 1U);
 
-    /* 5. Reset barrier & stats check */
+    /* 5. Reset barrier, generation invalidation & stats check */
+    henge_virgl_worker_advance_generation(worker, 2ULL);
     HENGE_CHECK(henge_virgl_worker_enqueue_reset(worker, 2ULL) == 0);
     HENGE_CHECK(henge_virgl_worker_drain(worker, 2000U) == 0);
+    HENGE_CHECK(henge_virtio_gpu_active_contexts(gpu) == 0U);
     HengeVirglWorkerStats stats;
     henge_virgl_worker_get_stats(worker, &stats);
     HENGE_CHECK(stats.cmds_enqueued == 9ULL && stats.cmds_completed == 9ULL);
