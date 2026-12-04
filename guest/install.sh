@@ -488,7 +488,7 @@ elif command -v zypper >/dev/null 2>&1; then
     zypper --non-interactive install --no-recommends \
         lxqt-session lxqt-panel lxqt-config openbox sddm qterminal pcmanfm-qt \
         xorg-x11-server xf86-video-fbdev Mesa-dri Mesa-gallium Mesa-libEGL1
-    zypper --non-interactive install --no-recommends Mesa-vulkan-device-select vulkan-tools 2>/dev/null || true
+    zypper --non-interactive install --no-recommends libvulkan_virtio vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
         zypper --non-interactive install --no-recommends labwc lxqt-wayland-session xwayland 2>/dev/null || true
     fi
