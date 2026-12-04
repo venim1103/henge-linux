@@ -589,8 +589,14 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             HvFbVgpuSnapshot vgpuSnap;
             memset(&vgpuSnap, 0, sizeof vgpuSnap);
             BOOL vgpuMode = (hv_fb_display_peek_vgpu(fb, &vgpuSnap) == 0 && vgpuSnap.active != 0);
+            /* Under -fobjc-arc, assigning bridged pointers to __strong locals while
+             * hengelinux_render_lock() is held retains them across the temporary unlock
+             * around CAMetalLayer.nextDrawable(). */
             id<MTLTexture> directMetalTex = (vgpuMode && vgpuSnap.mtl_texture != NULL)
                 ? (__bridge id<MTLTexture>)vgpuSnap.mtl_texture
+                : nil;
+            id<MTLSharedEvent> snapSharedEvent = (vgpuMode && vgpuSnap.shared_event != NULL)
+                ? (__bridge id<MTLSharedEvent>)vgpuSnap.shared_event
                 : nil;
             BOOL hasDirectMetalTex = (directMetalTex != nil &&
                                       vgpuSnap.iosurface_w >= 4u && vgpuSnap.iosurface_h >= 4u &&
@@ -682,8 +688,8 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
                 uploadTex = directMetalTex;
                 w = vgpuSnap.iosurface_w;
                 h = vgpuSnap.iosurface_h;
-                if (vgpuSnap.shared_event != NULL && vgpuSnap.signal_value > 0ull) {
-                    waitSharedEvent = (__bridge id<MTLSharedEvent>)vgpuSnap.shared_event;
+                if (snapSharedEvent != nil && vgpuSnap.signal_value > 0ull) {
+                    waitSharedEvent = snapSharedEvent;
                     waitSignalValue = vgpuSnap.signal_value;
                 }
             } else if (vgpuMode && vgpuSnap.iosurface != NULL &&
@@ -712,8 +718,8 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
                     uploadTex = ioSurfaceTexture;
                     w = vgpuSnap.iosurface_w;
                     h = vgpuSnap.iosurface_h;
-                    if (vgpuSnap.shared_event != NULL && vgpuSnap.signal_value > 0ull) {
-                        waitSharedEvent = (__bridge id<MTLSharedEvent>)vgpuSnap.shared_event;
+                    if (snapSharedEvent != nil && vgpuSnap.signal_value > 0ull) {
+                        waitSharedEvent = snapSharedEvent;
                         waitSignalValue = vgpuSnap.signal_value;
                     }
                 }

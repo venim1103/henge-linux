@@ -55,6 +55,10 @@ int henge_gpu_swapchain_resize(HengeGpuSwapchain *sc,
 int henge_gpu_swapchain_acquire_back(HengeGpuSwapchain *sc,
                                      uint32_t *out_slot_idx,
                                      HengeGpuSwapchainSlot *out_slot);
+/*
+ * Both publish APIs retain non-NULL shared_event (and mtl_texture) handles on iPhoneOS
+ * and release any previously stored handle on replacement or swapchain teardown.
+ */
 int henge_gpu_swapchain_publish(HengeGpuSwapchain *sc,
                                 uint32_t slot_idx,
                                 void *shared_event,
@@ -91,7 +95,7 @@ uint64_t henge_gpu_clamp_memory_budget(uint64_t reported_budget_bytes,
                                        uint64_t avail_memory_bytes);
 
 /*
- * Bounded 64 MiB LRU shader disk cache (for EGL_ANDROID_blob_cache).
+ * Bounded 128 MiB LRU shader disk cache (for EGL_ANDROID_blob_cache & Vulkan pipeline cache).
  * Verifies directory writability before activation and evicts oldest entries by mtime.
  */
 typedef struct {

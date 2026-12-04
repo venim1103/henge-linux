@@ -75,7 +75,7 @@ Open the **Hardware** tab to tune the selected VM:
    - Pick a device preset (**iPhone (4–6 GB)**: `1.0 GiB / 2 vCPU`, **iPhone Pro (8 GB)**: `1.5 GiB / 4 vCPU`, **iPhone 12 GB Pro / Duo (Entitled)**: `3.0 GiB / 4 vCPU`, **M-Series iPad Pro (Entitled)**: `4.0 GiB / 6 vCPU`) or adjust **Virtual CPUs** (`1`–`8`) and **Guest RAM** (`512`–`10,240 MiB` via slider, stepper, or `1G` / `1.5G` / `2G` / `3G` / `4G` pills — automatically selecting the **Custom** profile when customized).
    - Check the stacked **Jetsam Memory Breakdown Bar** (Guest RAM + JIT Pool + GPU Reserve + Free Margin against live `os_proc_available_memory()`).
 2. **Display Adapter:**
-   - **3D VirtIO-GPU VirGL (ANGLE Metal):** Hardware-accelerated OpenGL ES 3.0 / VirGL 3D on Apple Silicon Metal via zero-copy `IOSurfaceRef` + `MTLSharedEvent` swapchains, persistent `64 MiB` Metal shader cache, ES 3.0 sampler wrap sanitization, and automatic 5-frame crash recovery fallback.
+   - **3D VirtIO-GPU VirGL (ANGLE Metal):** Hardware-accelerated OpenGL ES 3.0 / VirGL 3D on Apple Silicon Metal via zero-copy `IOSurfaceRef` + `MTLSharedEvent` swapchains, persistent `128 MiB` Metal shader cache, ES 3.0 sampler wrap sanitization, and automatic 5-frame crash recovery fallback.
    - **2D VirtIO-GPU KMS (EDID + Metal):** Native `/dev/dri/card0` KMS with alpha-blended Metal hardware cursor, dirty-rect partial uploads, and dynamic EDID 1.4 resolutions (`1024×768` portrait / widescreen landscape / up to `4K UHD` external) with minimal RAM overhead.
    - **2D UEFI GOP (Metal):** Universal `simpledrm`/`efifb` framebuffer — ideal for initial Ubuntu Cloud boots before `linux-modules-extra` (`virtio-gpu.ko`) is installed.
 3. **GPU Budget, Refresh Rate & External Display:**

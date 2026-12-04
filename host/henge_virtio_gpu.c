@@ -54,7 +54,6 @@ typedef struct {
     uint64_t              map_offset;
     uint8_t              *blob_host_ptr;
     uint64_t              blob_host_size;
-    uint32_t              scanout_offset0;
     uint8_t               uuid[16];
     uint32_t              dirty_x0;
     uint32_t              dirty_y0;
@@ -170,6 +169,7 @@ typedef struct {
     uint32_t scanout_y;  /* Active SET_SCANOUT rect Y offset within resource */
     uint32_t scanout_w;  /* Active SET_SCANOUT rect width (0 = use resource width) */
     uint32_t scanout_h;  /* Active SET_SCANOUT rect height (0 = use resource height) */
+    uint32_t blob_offset0; /* Active SET_SCANOUT_BLOB plane-0 byte offset (per-scanout) */
     uint32_t resource_id;
     uint32_t cursor_resource_id;
     uint32_t cursor_x;
@@ -362,6 +362,7 @@ void henge_virtio_gpu_reset(HengeVirtioGpuDevice *dev) {
         dev->scanouts[s].scanout_y = 0U;
         dev->scanouts[s].scanout_w = 0U;
         dev->scanouts[s].scanout_h = 0U;
+        dev->scanouts[s].blob_offset0 = 0U;
         dev->scanouts[s].force_full_dirty = false;
         dev->scanouts[s].cursor_resource_id = 0U;
         dev->scanouts[s].cursor_x = 0U;
@@ -832,12 +833,14 @@ static HengeVirtioGpuRespType set_scanout_locked(HengeVirtioGpuDevice *dev,
                    (dev->scanouts[scanout_id].scanout_x != next_x) ||
                    (dev->scanouts[scanout_id].scanout_y != next_y) ||
                    (dev->scanouts[scanout_id].scanout_w != next_w) ||
-                   (dev->scanouts[scanout_id].scanout_h != next_h);
+                   (dev->scanouts[scanout_id].scanout_h != next_h) ||
+                   (dev->scanouts[scanout_id].blob_offset0 != 0U);
     dev->scanouts[scanout_id].resource_id = resource_id;
     dev->scanouts[scanout_id].scanout_x = next_x;
     dev->scanouts[scanout_id].scanout_y = next_y;
     dev->scanouts[scanout_id].scanout_w = next_w;
     dev->scanouts[scanout_id].scanout_h = next_h;
+    dev->scanouts[scanout_id].blob_offset0 = 0U;
     if (changed && resource_id != 0U) {
         dev->scanouts[scanout_id].force_full_dirty = true;
     }
@@ -901,8 +904,9 @@ int henge_virtio_gpu_get_scanout_rect(const HengeVirtioGpuDevice *dev,
     return 0;
 }
 
-static const uint8_t *resolve_scanout_base_locked(const HengeGpuResourceSlot *res) {
-    if (res == NULL || res->width == 0U || res->height == 0U ||
+static const uint8_t *resolve_scanout_base_locked(const HengeGpuScanoutState *sc,
+                                                  const HengeGpuResourceSlot *res) {
+    if (sc == NULL || res == NULL || res->width == 0U || res->height == 0U ||
         (uint64_t)res->stride < (uint64_t)res->width * 4ULL) {
         return NULL;
     }
@@ -912,13 +916,18 @@ static const uint8_t *resolve_scanout_base_locked(const HengeGpuResourceSlot *re
     if (!res->is_blob) {
         return NULL;
     }
-    uint64_t needed = (uint64_t)res->scanout_offset0 + (uint64_t)res->stride * (uint64_t)res->height;
+    uint64_t offset0 = (uint64_t)sc->blob_offset0;
+    uint64_t needed = offset0 + (uint64_t)res->stride * (uint64_t)res->height;
     if (res->blob_host_ptr != NULL && res->blob_host_size >= needed) {
-        return res->blob_host_ptr + res->scanout_offset0;
+        return res->blob_host_ptr + offset0;
     }
-    if (res->backing_count == 1U && res->backing != NULL &&
+    /* Only pure BLOB_MEM_GUEST resources (which are not mapped via MAP_BLOB) resolve
+     * directly from their single-segment guest RAM backing. HOST3D / HOST3D_GUEST blobs
+     * must resolve exclusively via blob_host_ptr so UNMAP_BLOB invalidation is exact. */
+    if (res->blob_mem == HENGE_VIRTIO_GPU_BLOB_MEM_GUEST &&
+        res->backing_count == 1U && res->backing != NULL &&
         res->backing[0].host_ptr != NULL && res->backing[0].length >= needed) {
-        return res->backing[0].host_ptr + res->scanout_offset0;
+        return res->backing[0].host_ptr + offset0;
     }
     return NULL;
 }
@@ -937,7 +946,7 @@ int henge_virtio_gpu_get_scanout_frame(const HengeVirtioGpuDevice *dev,
     HengeGpuScanoutState *sc = &mut->scanouts[scanout_id];
     uint32_t res_id = sc->resource_id;
     HengeGpuResourceSlot *res = find_resource_locked(mut, res_id);
-    const uint8_t *base_ptr = resolve_scanout_base_locked(res);
+    const uint8_t *base_ptr = resolve_scanout_base_locked(sc, res);
     if (base_ptr == NULL) {
         pthread_mutex_unlock(&mut->lock);
         return -1;
@@ -970,7 +979,7 @@ int henge_virtio_gpu_consume_scanout_dirty(HengeVirtioGpuDevice *dev,
     pthread_mutex_lock(&dev->lock);
     HengeGpuScanoutState *sc = &dev->scanouts[scanout_id];
     HengeGpuResourceSlot *res = find_resource_locked(dev, sc->resource_id);
-    if (resolve_scanout_base_locked(res) == NULL) {
+    if (resolve_scanout_base_locked(sc, res) == NULL) {
         sc->force_full_dirty = false;
         pthread_mutex_unlock(&dev->lock);
         return -1;
@@ -1254,6 +1263,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
                     dev->scanouts[s].scanout_y = 0U;
                     dev->scanouts[s].scanout_w = 0U;
                     dev->scanouts[s].scanout_h = 0U;
+                    dev->scanouts[s].blob_offset0 = 0U;
                     dev->scanouts[s].force_full_dirty = false;
                 }
                 if (dev->scanouts[s].cursor_resource_id == resource_id) {
@@ -1842,9 +1852,15 @@ HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *d
         res->height = height;
         res->format = format;
         res->stride = (uint32_t)eff_stride;
-        res->scanout_offset0 = offset0;
     }
+    uint32_t prev_offset0 = dev->scanouts[scanout_id].blob_offset0;
     HengeVirtioGpuRespType resp = set_scanout_locked(dev, scanout_id, resource_id, x, y, width, height);
+    if (resp == HENGE_VIRTIO_GPU_RESP_OK_NODATA && resource_id != 0U) {
+        dev->scanouts[scanout_id].blob_offset0 = offset0;
+        if (prev_offset0 != offset0) {
+            dev->scanouts[scanout_id].force_full_dirty = true;
+        }
+    }
     pthread_mutex_unlock(&dev->lock);
     return resp;
 }

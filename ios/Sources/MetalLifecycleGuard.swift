@@ -48,10 +48,16 @@ final class MetalLifecycleGuard: ObservableObject {
         guard !isPaused else { return }
         isPaused = true
         hengelinux_set_render_paused(true)
-        // Synchronously drain both Venus Vulkan queues (vkDeviceWaitIdle) and the
-        // dedicated VirGL/ANGLE worker queue before UIKit revokes GPU privileges.
-        henge_venus_gate_pause(250)
-        henge_virgl_drain_active_worker(250)
+        // Share a single 250 ms main-thread budget across both the Venus Vulkan
+        // submission gate/drain and the VirGL/ANGLE worker drain before UIKit
+        // revokes GPU privileges on willResignActive.
+        let totalBudgetMs: UInt64 = 250
+        let startNs = DispatchTime.now().uptimeNanoseconds
+        henge_venus_gate_pause(UInt32(totalBudgetMs))
+        let elapsedMs = (DispatchTime.now().uptimeNanoseconds &- startNs) / 1_000_000
+        // Note: 0 means unbounded wait in henge_virgl_worker_drain(), so clamp to >= 1 ms.
+        let remainingMs: UInt32 = elapsedMs < totalBudgetMs ? UInt32(totalBudgetMs - elapsedMs) : 1
+        henge_virgl_drain_active_worker(remainingMs)
     }
 
     func resumeRendering() {

@@ -59,7 +59,7 @@ NS_SWIFT_UI_ACTOR
 - (void)setConfiguredVramCapMiB:(uint32_t)vramMiB;
 /// Configure whether the next VM launch exposes a second VirtIO-GPU scanout (extended display).
 - (void)setDualScanoutEnabled:(BOOL)enabled;
-/// Clear the bounded 64 MiB LRU shader cache under Library/Caches/HengeShaders/.
+/// Clear the bounded 128 MiB LRU shader cache under Library/Caches/HengeShaders/.
 - (BOOL)clearShaderCache;
 - (uint64_t)shaderCacheSizeBytes;
 /// Trigger immediate GPU memory pressure reclaim (called on didReceiveMemoryWarning).
