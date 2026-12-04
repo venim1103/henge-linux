@@ -1901,6 +1901,9 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     bwcfg.on_hostmem_unmap = test_blob_order_on_hostmem_unmap;
     HengeVirglWorker *bworker = henge_virgl_worker_create(&bwcfg);
     HENGE_CHECK(bworker != NULL);
+    HENGE_CHECK(!henge_virgl_active_worker_is_venus_active());
+    henge_virgl_register_active_worker(bworker);
+    HENGE_CHECK(!henge_virgl_active_worker_is_venus_active());
 
     uint8_t unmap_payload[4];
     uint32_t rid77 = 77U;
