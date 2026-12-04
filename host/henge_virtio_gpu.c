@@ -1822,8 +1822,10 @@ HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *d
                                                          uint32_t resource_id,
                                                          uint32_t x,
                                                          uint32_t y,
-                                                         uint32_t width,
-                                                         uint32_t height,
+                                                         uint32_t rect_width,
+                                                         uint32_t rect_height,
+                                                         uint32_t blob_width,
+                                                         uint32_t blob_height,
                                                          uint32_t format,
                                                          uint32_t stride0,
                                                          uint32_t offset0) {
@@ -1835,13 +1837,25 @@ HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *d
     }
     pthread_mutex_lock(&dev->lock);
     dev->cmd_count++;
+    uint32_t eff_rect_w = rect_width;
+    uint32_t eff_rect_h = rect_height;
     if (resource_id != 0U) {
         HengeGpuResourceSlot *res = find_resource_locked(dev, resource_id);
         if (res == NULL) {
             pthread_mutex_unlock(&dev->lock);
             return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
         }
-        if (width == 0U || height == 0U || width > 7680U || height > 4320U) {
+        uint32_t eff_blob_w = (blob_width > 0U) ? blob_width : rect_width;
+        uint32_t eff_blob_h = (blob_height > 0U) ? blob_height : rect_height;
+        if (eff_blob_w == 0U || eff_blob_h == 0U || eff_blob_w > 7680U || eff_blob_h > 4320U) {
+            pthread_mutex_unlock(&dev->lock);
+            return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+        }
+        eff_rect_w = (rect_width > 0U) ? rect_width : ((x < eff_blob_w) ? (eff_blob_w - x) : 0U);
+        eff_rect_h = (rect_height > 0U) ? rect_height : ((y < eff_blob_h) ? (eff_blob_h - y) : 0U);
+        if (eff_rect_w == 0U || eff_rect_h == 0U ||
+            (uint64_t)x + (uint64_t)eff_rect_w > (uint64_t)eff_blob_w ||
+            (uint64_t)y + (uint64_t)eff_rect_h > (uint64_t)eff_blob_h) {
             pthread_mutex_unlock(&dev->lock);
             return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
         }
@@ -1850,22 +1864,22 @@ HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *d
             pthread_mutex_unlock(&dev->lock);
             return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
         }
-        uint64_t min_stride = (uint64_t)width * 4ULL;
+        uint64_t min_stride = (uint64_t)eff_blob_w * 4ULL;
         uint64_t eff_stride = (stride0 >= min_stride) ? (uint64_t)stride0 : min_stride;
         if (res->is_blob && res->blob_size > 0ULL) {
-            uint64_t end_bytes = (uint64_t)offset0 + eff_stride * (uint64_t)height;
+            uint64_t end_bytes = (uint64_t)offset0 + eff_stride * (uint64_t)eff_blob_h;
             if (end_bytes > res->blob_size) {
                 pthread_mutex_unlock(&dev->lock);
                 return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
             }
         }
-        res->width = width;
-        res->height = height;
+        res->width = eff_blob_w;
+        res->height = eff_blob_h;
         res->format = format;
         res->stride = (uint32_t)eff_stride;
     }
     uint32_t prev_offset0 = dev->scanouts[scanout_id].blob_offset0;
-    HengeVirtioGpuRespType resp = set_scanout_locked(dev, scanout_id, resource_id, x, y, width, height);
+    HengeVirtioGpuRespType resp = set_scanout_locked(dev, scanout_id, resource_id, x, y, eff_rect_w, eff_rect_h);
     if (resp == HENGE_VIRTIO_GPU_RESP_OK_NODATA && resource_id != 0U) {
         dev->scanouts[scanout_id].blob_offset0 = offset0;
         if (prev_offset0 != offset0) {
