@@ -916,6 +916,12 @@ static const uint8_t *resolve_scanout_base_locked(const HengeGpuScanoutState *sc
     if (!res->is_blob) {
         return NULL;
     }
+    /* Linear blob scanout feeds the native BGRA8/BGRX8 (XR24 / MTLPixelFormatBGRA8Unorm)
+     * zero-copy path directly, so non-BGRA formats must not be exposed with swapped channels. */
+    if (res->format != HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM &&
+        res->format != HENGE_VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM) {
+        return NULL;
+    }
     uint64_t offset0 = (uint64_t)sc->blob_offset0;
     uint64_t needed = offset0 + (uint64_t)res->stride * (uint64_t)res->height;
     if (res->blob_host_ptr != NULL && res->blob_host_size >= needed) {
@@ -1836,6 +1842,11 @@ HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *d
             return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
         }
         if (width == 0U || height == 0U || width > 7680U || height > 4320U) {
+            pthread_mutex_unlock(&dev->lock);
+            return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+        }
+        if (format != HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM &&
+            format != HENGE_VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM) {
             pthread_mutex_unlock(&dev->lock);
             return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
         }

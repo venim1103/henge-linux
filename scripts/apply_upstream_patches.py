@@ -1585,10 +1585,21 @@ static int vgpu_hostmem_map(void *opaque,
                             uint64_t shm_offset,
                             uint64_t size,
                             void *host_ptr,
-                            uint32_t flags) {
+                            uint32_t flags,
+                            uint64_t generation) {
     HvVirtioGpuPci *g = (HvVirtioGpuPci *)opaque;
     if (!g || !g->vio.m || !host_ptr) return -1;
-    return henge_hostmem_map(&g->vio.m->hostmem, res_id, shm_offset, size, (uint8_t *)host_ptr, flags);
+    HvMachine *m = g->vio.m;
+    /* Serialize with vgpu_reset() (which holds hv_dev_lock while bumping vgpu_gen and
+     * clearing m->hostmem) so an in-flight pre-reset MAP_BLOB cannot insert a dangling slot. */
+    hv_dev_lock(m);
+    int rc = -1;
+    if (atomic_load_explicit(&g->shutting_down, memory_order_acquire) == 0 &&
+        generation == atomic_load_explicit(&g->vgpu_gen, memory_order_acquire)) {
+        rc = henge_hostmem_map(&m->hostmem, res_id, shm_offset, size, (uint8_t *)host_ptr, flags);
+    }
+    hv_dev_unlock(m);
+    return rc;
 }
 
 static int vgpu_hostmem_unmap(void *opaque, uint32_t res_id) {
@@ -2265,7 +2276,14 @@ void hv_pl011_detach(HvPl011 *u);
 void hv_winvirt_destroy(HvWinVirt *b) {
     if (!b) return;
     if (b->vgpu) {
-        atomic_store_explicit(&b->vgpu->shutting_down, 1, memory_order_release);
+        if (b->m) {
+            hv_dev_lock(b->m);
+            atomic_store_explicit(&b->vgpu->shutting_down, 1, memory_order_release);
+            henge_hostmem_clear(&b->m->hostmem);
+            hv_dev_unlock(b->m);
+        } else {
+            atomic_store_explicit(&b->vgpu->shutting_down, 1, memory_order_release);
+        }
         /* Synchronously detach Metal display pointers BEFORE virgl_worker_destroy unmaps blobs. */
         hengelinux_render_lock();
         if (b->fb) {
@@ -2275,9 +2293,6 @@ void hv_winvirt_destroy(HvWinVirt *b) {
             hv_fb_display_set_cursor(b->fb, NULL, 0u, 0u, 0u, 0, 0, 0, 0, 0, 0ull, 0ull);
         }
         hengelinux_render_unlock();
-        if (b->m) {
-            henge_hostmem_clear(&b->m->hostmem);
-        }
         if (b->vgpu->worker) {
             henge_virgl_worker_destroy(b->vgpu->worker);
             b->vgpu->worker = NULL;

@@ -46,7 +46,8 @@ typedef int (*HengeVirglHostMemMapFn)(void *opaque,
                                       uint64_t shm_offset,
                                       uint64_t size,
                                       void *host_ptr,
-                                      uint32_t flags);
+                                      uint32_t flags,
+                                      uint64_t generation);
 typedef int (*HengeVirglHostMemUnmapFn)(void *opaque, uint32_t resource_id);
 
 typedef struct {

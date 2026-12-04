@@ -1614,13 +1614,24 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                         host_ptr == NULL || map_size == 0ULL) {
                         (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
                         resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
-                    } else if (w->on_hostmem_map != NULL &&
-                               w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U) != 0) {
-                        (void)virgl_renderer_resource_unmap(res_id);
-                        (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
-                        resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
                     } else {
-                        (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, host_ptr, map_size);
+                        /* Re-check generation right before installing into the guest SHM BAR
+                         * in case vgpu_reset() advanced active_generation while MAP_BLOB was in flight. */
+                        pthread_mutex_lock(&w->mu);
+                        bool stale_gen = (node->generation < w->active_generation);
+                        pthread_mutex_unlock(&w->mu);
+                        if (stale_gen) {
+                            (void)virgl_renderer_resource_unmap(res_id);
+                            (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
+                            resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
+                        } else if (w->on_hostmem_map != NULL &&
+                                   w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U, node->generation) != 0) {
+                            (void)virgl_renderer_resource_unmap(res_id);
+                            (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
+                            resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                        } else {
+                            (void)henge_virtio_gpu_set_blob_host_ptr(w->gpu, res_id, host_ptr, map_size);
+                        }
                     }
 #else
                     (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
