@@ -154,6 +154,11 @@ targets:
             mkdir -p "$DEST_DIR"
             rm -rf "${DEST_DIR}/MoltenVK.framework"
             cp -R "$MVK_SRC" "${DEST_DIR}/MoltenVK.framework"
+            if [ "${CODE_SIGNING_ALLOWED:-NO}" = "YES" ]; then
+              SIGN_ID="${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
+              [ -n "$SIGN_ID" ] || SIGN_ID="-"
+              codesign --force --sign "$SIGN_ID" --timestamp=none "${DEST_DIR}/MoltenVK.framework"
+            fi
             echo "[HengeLinux] Embedded MoltenVK.framework into ${DEST_DIR}"
           fi
     settings:

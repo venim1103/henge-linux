@@ -43,6 +43,7 @@ VIRGL_VER="1.2.0"
 VIRGL_URL="https://gitlab.freedesktop.org/virgl/virglrenderer/-/archive/${VIRGL_VER}/virglrenderer-${VIRGL_VER}.tar.gz"
 MOLTENVK_VER="1.4.2"
 MOLTENVK_DEFAULT_URL="https://github.com/KhronosGroup/MoltenVK/releases/download/v${MOLTENVK_VER}/MoltenVK-ios.tar"
+MOLTENVK_SHA256="b5d947b1660e6e9fed40b9cd2387e160aaab9e80b775c0cef7e14059405178c1"
 
 REQUIRED_LIBS=(libEGL.a libGLESv2.a libepoxy.a libvirglrenderer.a)
 REQUIRED_HDRS=(
@@ -53,7 +54,45 @@ REQUIRED_HDRS=(
     "$GPU_DEPS/include/virglrenderer.h"
 )
 
-VIRGL_STAMP_EXPECTED="virgl-${VIRGL_VER}-venus-dload-v1-$(shasum -a 256 "$SCRIPT_DIR/patch_gpu_deps.py" | awk '{print $1}' | cut -c1-12)"
+# Compute per-component patch hashes via AST so prefix-restored CI caches always invalidate
+# ANGLE or libepoxy when their patches/versions change, without forcing an ANGLE rebuild
+# when only virglrenderer/Venus or MoltenVK changes.
+component_patch_hash() {
+    python3 - "$SCRIPT_DIR/patch_gpu_deps.py" "$@" <<'PY'
+import ast, hashlib, pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+tree = ast.parse(src)
+wanted = set(sys.argv[2:])
+h = hashlib.sha256()
+for node in tree.body:
+    if isinstance(node, ast.FunctionDef) and node.name in wanted:
+        seg = ast.get_source_segment(src, node) or ""
+        h.update(node.name.encode("utf-8"))
+        h.update(b"\0")
+        h.update(seg.encode("utf-8"))
+        h.update(b"\0")
+print(h.hexdigest()[:12])
+PY
+}
+
+ANGLE_STAMP_EXPECTED="angle-${ANGLE_TAG//\//-}-ios${IOS_MIN_VERSION}-v1-$(component_patch_hash patch_angle)"
+ANGLE_STAMP_FILE="$GPU_DEPS/.angle-build-stamp"
+angle_up_to_date=0
+if [ -s "$GPU_DEPS/lib/libEGL.a" ] && [ -s "$GPU_DEPS/lib/libGLESv2.a" ] && \
+   [ -s "$GPU_DEPS/include/EGL/egl.h" ] && [ -s "$ANGLE_STAMP_FILE" ] && \
+   [ "$(cat "$ANGLE_STAMP_FILE")" = "$ANGLE_STAMP_EXPECTED" ]; then
+    angle_up_to_date=1
+fi
+
+EPOXY_STAMP_EXPECTED="epoxy-${EPOXY_VER}-${EPOXY_SHA256:0:12}-ios${IOS_MIN_VERSION}-v1-$(component_patch_hash patch_epoxy)"
+EPOXY_STAMP_FILE="$GPU_DEPS/.epoxy-build-stamp"
+epoxy_up_to_date=0
+if [ -s "$GPU_DEPS/lib/libepoxy.a" ] && [ -s "$GPU_DEPS/include/epoxy/egl.h" ] && \
+   [ -s "$EPOXY_STAMP_FILE" ] && [ "$(cat "$EPOXY_STAMP_FILE")" = "$EPOXY_STAMP_EXPECTED" ]; then
+    epoxy_up_to_date=1
+fi
+
+VIRGL_STAMP_EXPECTED="virgl-${VIRGL_VER}-ios${IOS_MIN_VERSION}-venus-dload-v1-$(component_patch_hash _replace_call_balanced patch_virgl)"
 VIRGL_STAMP_FILE="$GPU_DEPS/.virgl-build-stamp"
 virgl_up_to_date=0
 if [ -s "$GPU_DEPS/lib/libvirglrenderer.a" ] && [ -s "$GPU_DEPS/include/virglrenderer.h" ] && \
@@ -81,6 +120,8 @@ done
 for hdr in "${REQUIRED_HDRS[@]}"; do
     [ -s "$hdr" ] || have_all_cached=0
 done
+[ "$angle_up_to_date" -eq 1 ] || have_all_cached=0
+[ "$epoxy_up_to_date" -eq 1 ] || have_all_cached=0
 [ "$virgl_up_to_date" -eq 1 ] || have_all_cached=0
 [ "$mvk_up_to_date" -eq 1 ] || have_all_cached=0
 
@@ -139,7 +180,7 @@ EOF
 # ---------------------------------------------------------------------------
 # 1. Google ANGLE (Metal-only static archives: libEGL.a, libGLESv2.a)
 # ---------------------------------------------------------------------------
-if [ ! -s "$GPU_DEPS/lib/libEGL.a" ] || [ ! -s "$GPU_DEPS/lib/libGLESv2.a" ] || [ ! -s "$GPU_DEPS/include/EGL/egl.h" ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
+if [ "$angle_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
     echo "[gpu-deps] Building Metal-only static Google ANGLE ($ANGLE_TAG) for arm64-apple-ios${IOS_MIN_VERSION}"
     ANGLE_DIR="$WORK_DIR/godot-angle-static"
     if [ ! -d "$ANGLE_DIR/.git" ]; then
@@ -252,6 +293,7 @@ Version: 3.0
 Libs: -L\${libdir} -lGLESv2 -lc++ -framework Metal -framework IOSurface -framework QuartzCore -framework CoreFoundation
 Cflags: -I\${includedir} -DKHRONOS_STATIC
 EOF
+    printf '%s\n' "$ANGLE_STAMP_EXPECTED" > "$ANGLE_STAMP_FILE"
 else
     echo "[gpu-deps] Using cached ANGLE archives in $GPU_DEPS/lib"
 fi
@@ -259,7 +301,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. libepoxy 1.5.10 (static, direct ANGLE dispatch on iOS)
 # ---------------------------------------------------------------------------
-if [ ! -s "$GPU_DEPS/lib/libepoxy.a" ] || [ ! -s "$GPU_DEPS/include/epoxy/egl.h" ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
+if [ "$epoxy_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
     echo "[gpu-deps] Cross-compiling libepoxy ${EPOXY_VER} for arm64-apple-ios${IOS_MIN_VERSION}"
     EPOXY_TAR="$WORK_DIR/libepoxy-${EPOXY_VER}.tar.xz"
     if [ ! -s "$EPOXY_TAR" ]; then
@@ -291,6 +333,7 @@ if [ ! -s "$GPU_DEPS/lib/libepoxy.a" ] || [ ! -s "$GPU_DEPS/include/epoxy/egl.h"
         -Dtests=false
     ninja -C "$EPOXY_BLD" -j"$NCPU"
     ninja -C "$EPOXY_BLD" install
+    printf '%s\n' "$EPOXY_STAMP_EXPECTED" > "$EPOXY_STAMP_FILE"
 else
     echo "[gpu-deps] Using cached libepoxy.a in $GPU_DEPS/lib"
 fi
@@ -426,11 +469,32 @@ if [ "$mvk_up_to_date" -ne 1 ] || [ "${FORCE_REBUILD_GPU_DEPS:-0}" = "1" ]; then
         MVK_SLICE="$(find "$MOLTENVK_XCFRAMEWORK" -maxdepth 4 -type d -name 'MoltenVK.framework' -path '*ios-arm64/*' ! -path '*simulator*' ! -path '*static*' 2>/dev/null | head -n 1 || true)"
     else
         MVK_URL="${MOLTENVK_TAR_URL:-$MOLTENVK_DEFAULT_URL}"
+        case "$MVK_URL" in
+            https://*) ;;
+            *)
+                echo "[gpu-deps] ERROR: MOLTENVK_TAR_URL must use https:// (got: $MVK_URL)" >&2
+                exit 1
+                ;;
+        esac
+        if [ -n "${MOLTENVK_TAR_SHA256:-}" ]; then
+            EXPECTED_MVK_SHA="$MOLTENVK_TAR_SHA256"
+        elif [ "$MVK_URL" = "$MOLTENVK_DEFAULT_URL" ]; then
+            EXPECTED_MVK_SHA="$MOLTENVK_SHA256"
+        else
+            echo "[gpu-deps] ERROR: custom MOLTENVK_TAR_URL requires MOLTENVK_TAR_SHA256 for integrity verification" >&2
+            exit 1
+        fi
         MVK_TAR="$WORK_DIR/MoltenVK-${MOLTENVK_VER}-${MVK_SOURCE_HASH}-ios.tar"
         echo "[gpu-deps] Fetching Khronos MoltenVK v${MOLTENVK_VER} iOS dynamic framework"
         if [ ! -s "$MVK_TAR" ]; then
             curl -fL --retry 3 -o "${MVK_TAR}.part" "$MVK_URL"
             mv "${MVK_TAR}.part" "$MVK_TAR"
+        fi
+        GOT_MVK_SHA="$(shasum -a 256 "$MVK_TAR" | awk '{print $1}')"
+        if [ "$GOT_MVK_SHA" != "$EXPECTED_MVK_SHA" ]; then
+            echo "[gpu-deps] ERROR: MoltenVK SHA256 mismatch (got $GOT_MVK_SHA, expected $EXPECTED_MVK_SHA)" >&2
+            rm -f "$MVK_TAR"
+            exit 1
         fi
         MVK_UNPACK="$WORK_DIR/moltenvk-unpack"
         rm -rf "$MVK_UNPACK"

@@ -98,7 +98,7 @@ static void henge_on_vm_exit(int reason) {
         _bootLogPathStr = logURL.path.fileSystemRepresentation;
         hengelinux_start_console_capture(_bootLogPathStr.c_str());
 
-        /* Initialize writable 64 MiB LRU shader cache (Library/Caches/HengeShaders/). */
+        /* Initialize writable 128 MiB LRU shader cache (Library/Caches/HengeShaders/). */
         NSURL *cachesURL = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory
                                                                 inDomains:NSUserDomainMask].firstObject;
         if (cachesURL != nil) {

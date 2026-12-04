@@ -250,9 +250,14 @@ int henge_gpu_swapchain_publish(HengeGpuSwapchain *sc,
         release_shared_event_handle(&sc->slots[slot_idx].mtl_texture);
     }
     if (sc->slots[slot_idx].shared_event != shared_event) {
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        if (shared_event != NULL) {
+            CFRetain((CFTypeRef)shared_event);
+        }
+#endif
         release_shared_event_handle(&sc->slots[slot_idx].shared_event);
+        sc->slots[slot_idx].shared_event = shared_event;
     }
-    sc->slots[slot_idx].shared_event = shared_event;
     sc->slots[slot_idx].signal_value = signal_value;
     sc->slots[slot_idx].is_srgb = is_srgb;
     sc->slots[slot_idx].generation = sc->next_gen++;
@@ -276,6 +281,11 @@ int henge_gpu_swapchain_publish_metal_texture(HengeGpuSwapchain *sc,
     pthread_mutex_lock(&sc->mu);
     uint32_t slot_idx = sc->has_front ? ((sc->front_idx + 1U) % HENGE_GPU_SWAPCHAIN_SLOTS) : 0U;
     HengeGpuSwapchainSlot *s = &sc->slots[slot_idx];
+    /* Release any prior IOSurface in this slot so henge_gpu_swapchain_resize() does not
+     * falsely early-out on stale IOSurface geometry if VirGL resumes at these dimensions. */
+    if (s->iosurface != NULL) {
+        release_surface_handle(&s->iosurface);
+    }
     if (s->mtl_texture != mtl_texture) {
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         CFRetain((CFTypeRef)mtl_texture);
@@ -420,7 +430,7 @@ uint64_t henge_gpu_clamp_memory_budget(uint64_t reported_budget_bytes,
     return budget;
 }
 
-/* ===================== Bounded 64 MiB LRU Shader Disk Cache ===================== */
+/* ===================== Bounded 128 MiB LRU Shader Disk Cache ===================== */
 
 #ifndef PATH_MAX
 #define PATH_MAX 1024

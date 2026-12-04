@@ -542,6 +542,8 @@ def patch_virgl(virgl_root: Path) -> None:
                 "#endif\n"
                 "#endif\n"
             ) + vtxt
+            # vkr_library.c tries "libvulkan.so.1" first (redirected to @rpath) and only falls
+            # back to "libvulkan.so" if the first dlopen() fails (matching host/henge_virgl_worker.c).
             vtxt = vtxt.replace('"libvulkan.so.1"', '"@rpath/MoltenVK.framework/MoltenVK"')
             vtxt = vtxt.replace('"libvulkan.so"', '"Frameworks/MoltenVK.framework/MoltenVK"')
             vtxt = vtxt.replace('"libvulkan.1.dylib"', '"@rpath/MoltenVK.framework/MoltenVK"')

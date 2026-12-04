@@ -34,7 +34,7 @@ henge-linux/
 │   ├── henge_platform.{h,c}        # Darwin <104B sun_path formatter (iOS sandbox /tmp), TCR_EL1 decoder, RAM aligner, render & CNTVCT_EL0 guards
 │   ├── henge_txm_jit.{h,c}         # Dual-mode CLASSIC/TXM JIT, [4GiB, 64GiB) VA validator, 0x69 blessing, os_proc_available_memory(), LEDGER_NO_FOOTPRINT RAM
 │   ├── henge_brk.S                 # ARM64 brk #0x69 & brk #0xf00d traps with .cfi unwind & BTI landing pads
-│   ├── henge_gpu_surface.{h,c}     # 2-slot RAII IOSurfaceRef swapchains, 64 MiB LRU shader cache, Jetsam VRAM budgets & lock-free telemetry atomics
+│   ├── henge_gpu_surface.{h,c}     # 2-slot RAII IOSurfaceRef swapchains, 128 MiB LRU shader cache, Jetsam VRAM budgets & lock-free telemetry atomics
 │   ├── henge_virtio_gpu.{h,c}      # VirtIO-GPU 1.0 PCI (0x1af4:0x1050) 2D KMS + dirty rects + cursorq + EDID 1.4, 3D VirGL (4096 res, 1D PIPE_BUFFER) & atomic FNV-1a snapshots
 │   ├── henge_virgl_worker.{h,c}    # Dedicated 8 MiB-stack virgl_thread (libvirglrenderer 1.2.0 + ANGLE Metal EGL, ES 3.0 wrap sanitizer, IOSurface/MTLSharedEvent blits)
 │   ├── henge_qcow2.{h,c}           # Streaming QCOW2 v2/v3 unpacker (zlib/zstd, Extended L2), magic-byte detector, El Torito 2048B ISO check, APFS clone/compact
@@ -394,7 +394,7 @@ Empirical probing on Apple A18 Pro (`fecd18f`) confirmed ANGLE Metal (`ANGLE 2.1
   - Hook `VK_EXT_external_memory_metal` (`MTLTexture` + `MTLSharedEvent`) extraction in `SET_SCANOUT_BLOB` for tiled non-linear Venus swapchain images into `henge_gpu_swapchain_publish_metal_texture()` once verified on physical hardware.
 - [x] **Zero-Copy Metal Scanout Plumbing & `willResignActive` Venus Gate (`host/henge_gpu_surface.{h,c}`, `host/henge_virgl_worker.{h,c}`, `scripts/apply_upstream_patches.py`, `ios/Sources/MetalLifecycleGuard.swift`):**
   - Added direct `id<MTLTexture>` + `MTLSharedEvent` swapchain and presenter paths (`henge_gpu_swapchain_publish_metal_texture`, `hv_fb_display_set_metal_texture`, `devices/fb_metal.m`).
-  - Wrapped `vkQueueSubmit`, `vkQueueSubmit2`, and `vkQueuePresentKHR` via `henge_venus_get_instance_proc_addr` with `g_venus_gate_rw` + `g_venus_paused` (`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0`), drained synchronously via `vkDeviceWaitIdle()` inside `MetalLifecycleGuard.pauseRendering()` (250 ms budget).
+  - Wrapped `vkQueueSubmit`, `vkQueueSubmit2`, and `vkQueuePresentKHR` via `henge_venus_get_instance_proc_addr` with `g_venus_pause_mu`/`g_venus_pause_cv`, `g_venus_paused`, and `g_venus_active_submits` (`MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=0`), draining tracked devices on a detached `vkDeviceWaitIdle()` thread (with deferred drain/destroy handoff if an active submit or wait outlives the deadline) inside `MetalLifecycleGuard.pauseRendering()` under a shared 250 ms budget with the VirGL worker.
 - [x] **Jetsam Governance, UI & Guest Vulkan Tools (`host/henge_txm_jit.c`, `ios/Sources/SelfDebugJITClient.swift`, `HengeVMBridge.{h,mm}`, `GraphicsAndTelemetryUI.swift`, `HengeLinuxApp.swift`, `guest/install.sh`, `tests/test_core.c`):**
   - Added `henge_gpu_clamp_memory_budget()` clamping `VK_EXT_memory_budget` to `min(vram_cap, avail - 320 MiB)`, `Hybrid 3D` and `Venus Vulkan + Zink` display modes + RAM reserve tiers (`640/1024 MiB` and `512/896 MiB`), `128 MiB` shader cache ceiling, `isVenusVulkanActive`, guest `vulkan-virtio`/`vulkan-tools` + `henge-gl-zink` (with Debian 13 WSI guard), and unit tests (`CI Run #47192045592` green).
 - **Phase 4B (`v0.4.0`) Exit Gate (Physical iPhone A18 Pro + iOS 18 Device):**
