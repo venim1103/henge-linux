@@ -340,8 +340,10 @@ HengeVirtioGpuRespType henge_virtio_gpu_set_scanout_blob(HengeVirtioGpuDevice *d
                                                          uint32_t resource_id,
                                                          uint32_t x,
                                                          uint32_t y,
-                                                         uint32_t width,
-                                                         uint32_t height,
+                                                         uint32_t rect_width,
+                                                         uint32_t rect_height,
+                                                         uint32_t blob_width,
+                                                         uint32_t blob_height,
                                                          uint32_t format,
                                                          uint32_t stride0,
                                                          uint32_t offset0);

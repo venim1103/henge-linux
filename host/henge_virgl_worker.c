@@ -1695,10 +1695,8 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 uint32_t fmt = read_le32(node->payload + 32U);
                 uint32_t stride0 = read_le32(node->payload + 40U);
                 uint32_t offset0 = read_le32(node->payload + 56U);
-                uint32_t eff_w = (rw > 0U) ? rw : b_w;
-                uint32_t eff_h = (rh > 0U) ? rh : b_h;
                 resp_type = (uint32_t)henge_virtio_gpu_set_scanout_blob(
-                    w->gpu, scanout_id, res_id, rx, ry, eff_w, eff_h, fmt, stride0, offset0);
+                    w->gpu, scanout_id, res_id, rx, ry, rw, rh, b_w, b_h, fmt, stride0, offset0);
                 if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
                     scanout_id < HENGE_VIRTIO_GPU_MAX_SCANOUTS) {
                     /* Clear stale VirGL IOSurface front slot so fb_metal presents the live blob scanout. */

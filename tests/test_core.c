@@ -1611,11 +1611,11 @@ static void test_phase8_milestone81_blobs_hostmem_fences(void) {
     uint64_t mo = 0ULL, ms = 0ULL;
     HENGE_CHECK(henge_virtio_gpu_resource_is_mapped(gpu, 101U, &mo, &ms) && mo == 0x10000ULL && ms == (40ULL << 20));
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        gpu, 0U, 101U, 0U, 0U, 1920U, 1080U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 1920U * 4U, 0U) ==
+        gpu, 0U, 101U, 0U, 0U, 1920U, 1080U, 1920U, 1080U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 1920U * 4U, 0U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     /* Oversized offset0 exceeding 40 MiB blob must fail cleanly. */
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        gpu, 0U, 101U, 0U, 0U, 1920U, 1080U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 1920U * 4U, 39U << 20) ==
+        gpu, 0U, 101U, 0U, 0U, 1920U, 1080U, 1920U, 1080U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 1920U * 4U, 39U << 20) ==
         HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
     HENGE_CHECK(henge_virtio_gpu_unmap_blob(gpu, 101U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     HENGE_CHECK(!henge_virtio_gpu_resource_is_mapped(gpu, 101U, NULL, NULL));
@@ -1807,7 +1807,7 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     /* Undersized mapped host region (< offset0 + stride * height) must be rejected safely. */
     HENGE_CHECK(henge_virtio_gpu_set_blob_host_ptr(vgpu, 77U, blob_mem, 4096U) == 0);
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 0U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 4096U) ==
+        vgpu, 0U, 77U, 0U, 0U, 64U, 64U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 4096U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     const uint8_t *spx = NULL;
     uint32_t sw = 0U, sh = 0U, sstride = 0U;
@@ -1818,21 +1818,34 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(spx == blob_mem + 4096U && sw == 64U && sh == 64U && sstride == 256U);
     /* Non-BGRA linear blob formats must be rejected rather than displayed with swapped R/B channels. */
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, 256U, 0U) ==
+        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM, 256U, 0U) ==
         HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM, 256U, 0U) ==
+        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM, 256U, 0U) ==
         HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
     /* Binding the same blob to scanout 1 with BGRX8 and a different offset0 must not clobber scanout 0. */
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, 256U, 8192U) ==
+        vgpu, 1U, 77U, 0U, 0U, 64U, 64U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, 256U, 8192U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     const uint8_t *spx0 = NULL, *spx1 = NULL;
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 0U, &spx0, &sw, &sh, &sstride) == 0);
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 1U, &spx1, &sw, &sh, &sstride) == 0);
     HENGE_CHECK(spx0 == blob_mem + 4096U && spx1 == blob_mem + 8192U);
+    /* Cropped scanout rect inside a larger blob must preserve full blob bounds (not clamp crop size). */
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+        vgpu, 1U, 77U, 10U, 5U, 40U, 30U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, 256U, 8192U) ==
+        HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    uint32_t crx = 0U, cry = 0U, crw = 0U, crh = 0U;
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_rect(vgpu, 1U, &crx, &cry, &crw, &crh) == 0);
+    HENGE_CHECK(crx == 10U && cry == 5U && crw == 40U && crh == 30U);
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 1U, &spx1, &sw, &sh, &sstride) == 0);
+    HENGE_CHECK(spx1 == blob_mem + 8192U + 5U * 256U + 10U * 4U && sw == 40U && sh == 30U && sstride == 256U);
+    /* Crop rect exceeding blob bounds must be rejected cleanly. */
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
+        vgpu, 1U, 77U, 40U, 5U, 40U, 30U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, 256U, 8192U) ==
+        HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM);
+    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
+        vgpu, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     HengeGpuDirtyRect drect;
     HENGE_CHECK(henge_virtio_gpu_consume_scanout_dirty(vgpu, 0U, &drect) == 0 && drect.full);
     HENGE_CHECK(henge_virtio_gpu_process_ctrl(
@@ -1850,7 +1863,7 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
         HENGE_VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, 10ULL, sizeof(backing_buf)) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     HENGE_CHECK(henge_virtio_gpu_attach_backing(vgpu, 78U, &bentry, 1U) == 0);
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 78U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 0U) ==
+        vgpu, 1U, 78U, 0U, 0U, 64U, 64U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 0U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 1U, &spx1, &sw, &sh, &sstride) == -1);
     HENGE_CHECK(henge_virtio_gpu_create_blob(
@@ -1858,12 +1871,12 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
         0U, 0ULL, sizeof(backing_buf)) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     HENGE_CHECK(henge_virtio_gpu_attach_backing(vgpu, 79U, &bentry, 1U) == 0);
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 79U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 512U) ==
+        vgpu, 1U, 79U, 0U, 0U, 64U, 64U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 512U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 1U, &spx1, &sw, &sh, &sstride) == 0);
     HENGE_CHECK(spx1 == backing_buf + 512U);
     HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+        vgpu, 1U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
     HENGE_CHECK(henge_virtio_gpu_process_ctrl(
         vgpu, HENGE_VIRTIO_GPU_CMD_RESOURCE_UNREF, 0U, 78U, 0U, 0U, 0U, 0U, NULL, 0U) ==
         HENGE_VIRTIO_GPU_RESP_OK_NODATA);
@@ -1919,12 +1932,31 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(bctx.last_resp_type == HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC);
     HENGE_CHECK(!henge_virtio_gpu_resource_is_mapped(vgpu, 77U, NULL, NULL));
 
-    /* Re-map + set scanout0, then RESOURCE_UNREF must also clear display BEFORE hostmem unmap. */
+    /* Re-map + set cropped scanout0 via worker SET_SCANOUT_BLOB wire payload, then RESOURCE_UNREF
+     * must also clear display BEFORE hostmem unmap. */
     HENGE_CHECK(henge_virtio_gpu_map_blob(vgpu, 77U, 0x10000ULL, &minfo) == HENGE_VIRTIO_GPU_RESP_OK_MAP_INFO);
     HENGE_CHECK(henge_virtio_gpu_set_blob_host_ptr(vgpu, 77U, blob_mem, sizeof(blob_mem)) == 0);
-    HENGE_CHECK(henge_virtio_gpu_set_scanout_blob(
-        vgpu, 0U, 77U, 0U, 0U, 64U, 64U, HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 256U, 4096U) ==
-        HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    uint8_t ssb_payload[72];
+    memset(ssb_payload, 0, sizeof(ssb_payload));
+    uint32_t ssb_fields[18] = {
+        8U, 4U, 48U, 32U,  /* rect: x=8, y=4, w=48, h=32 crop */
+        0U, 77U,           /* scanout_id=0, resource_id=77 */
+        64U, 64U,          /* full blob width=64, height=64 */
+        HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, 0U,
+        256U, 0U, 0U, 0U,  /* strides[4] */
+        4096U, 0U, 0U, 0U  /* offsets[4] */
+    };
+    memcpy(ssb_payload, ssb_fields, sizeof(ssb_payload));
+    bcmd.cmd_type = HENGE_VIRTIO_GPU_CMD_SET_SCANOUT_BLOB;
+    bcmd.payload = ssb_payload;
+    bcmd.payload_len = sizeof(ssb_payload);
+    HENGE_CHECK(henge_virgl_worker_enqueue(bworker, &bcmd) == 0);
+    HENGE_CHECK(henge_virgl_worker_drain(bworker, 2000U) == 0);
+    HENGE_CHECK(bctx.last_resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_rect(vgpu, 0U, &crx, &cry, &crw, &crh) == 0);
+    HENGE_CHECK(crx == 8U && cry == 4U && crw == 48U && crh == 32U);
+    HENGE_CHECK(henge_virtio_gpu_get_scanout_frame(vgpu, 0U, &spx, &sw, &sh, &sstride) == 0);
+    HENGE_CHECK(spx == blob_mem + 4096U + 4U * 256U + 8U * 4U && sw == 48U && sh == 32U && sstride == 256U);
     bctx.display_events = 0;
     bctx.unmap_events = 0;
     bctx.display_before_unmap = 0;
