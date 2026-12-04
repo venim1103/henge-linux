@@ -127,6 +127,13 @@ void henge_virgl_worker_signal_fence(HengeVirglWorker *worker,
 int henge_virgl_worker_enqueue(HengeVirglWorker *worker, const HengeVirglCommand *cmd);
 
 /*
+ * Non-blocking generation advance called from vgpu_reset() BEFORE resetting core GPU state.
+ * Immediately invalidates any queued older-generation commands without yet triggering
+ * virgl_renderer_reset() so the caller can detach display pointers first.
+ */
+void henge_virgl_worker_advance_generation(HengeVirglWorker *worker, uint64_t new_generation);
+
+/*
  * Non-blocking reset barrier enqueued from vgpu_reset() under hv_dev_lock().
  * Drops stale pending fences older than new_generation and resets virglrenderer state.
  */

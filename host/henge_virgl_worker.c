@@ -2193,6 +2193,17 @@ static void *virgl_worker_thread_main(void *arg) {
 
         if (node->kind == HENGE_WORK_RESET) {
             flush_stale_fences(w, node->generation, false);
+            if (w->gpu != NULL) {
+                henge_virtio_gpu_reset(w->gpu);
+            }
+            for (uint32_t s = 0U; s < HENGE_VIRTIO_GPU_MAX_SCANOUTS; s++) {
+                if (w->swapchains[s] != NULL) {
+                    henge_gpu_swapchain_clear_front(w->swapchains[s]);
+                }
+            }
+            if (w->on_display_event != NULL) {
+                w->on_display_event(w->callback_opaque, 0U, false, true);
+            }
 #if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_ANGLE_EGL
             angle_release_all_bindings(w);
 #endif
@@ -2456,6 +2467,17 @@ int henge_virgl_worker_enqueue(HengeVirglWorker *worker, const HengeVirglCommand
     pthread_cond_signal(&worker->cv);
     pthread_mutex_unlock(&worker->mu);
     return 0;
+}
+
+void henge_virgl_worker_advance_generation(HengeVirglWorker *worker, uint64_t new_generation) {
+    if (worker == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&worker->mu);
+    if (new_generation > worker->active_generation) {
+        worker->active_generation = new_generation;
+    }
+    pthread_mutex_unlock(&worker->mu);
 }
 
 int henge_virgl_worker_enqueue_reset(HengeVirglWorker *worker, uint64_t new_generation) {

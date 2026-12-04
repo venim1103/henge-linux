@@ -1727,6 +1727,11 @@ static void vgpu_reset(HvVirtio *v) {
     HvVirtioGpuPci *g = v->dev;
     if (!g || !g->gpu) return;
     uint64_t next_gen = atomic_fetch_add_explicit(&g->vgpu_gen, 1ull, memory_order_acq_rel) + 1ull;
+    /* Invalidate queued older-generation commands BEFORE clearing hostmem and g->gpu,
+     * while deferring renderer teardown until display pointers are detached below. */
+    if (g->worker) {
+        henge_virgl_worker_advance_generation(g->worker, next_gen);
+    }
     if (v->m && henge_hostmem_slot_count(&v->m->hostmem) > 0u) {
         henge_hostmem_clear(&v->m->hostmem);
         hv_machine_hostmem_shootdown(v->m);
