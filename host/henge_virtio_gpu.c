@@ -1798,6 +1798,19 @@ int henge_virtio_gpu_set_blob_host_ptr(HengeVirtioGpuDevice *dev,
     return 0;
 }
 
+bool henge_virtio_gpu_resource_is_blob(const HengeVirtioGpuDevice *dev,
+                                       uint32_t resource_id) {
+    if (dev == NULL || resource_id == 0U) {
+        return false;
+    }
+    HengeVirtioGpuDevice *mut = (HengeVirtioGpuDevice *)dev;
+    pthread_mutex_lock(&mut->lock);
+    HengeGpuResourceSlot *res = find_resource_locked(mut, resource_id);
+    bool is_blob = (res != NULL && res->is_blob);
+    pthread_mutex_unlock(&mut->lock);
+    return is_blob;
+}
+
 bool henge_virtio_gpu_resource_is_mapped(const HengeVirtioGpuDevice *dev,
                                          uint32_t resource_id,
                                          uint64_t *out_offset,

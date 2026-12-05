@@ -189,6 +189,45 @@ def patch_kosmickrisp(mesa_root: Path) -> None:
         kk_vk_meson.write_text(kvm.replace(old_sh, new_sh, 1), encoding="utf-8")
         print(f"[kk-patch] {kk_vk_meson}: enabled explicit iOS framework linkage")
 
+    # 6. src/kosmickrisp/vulkan/kk_physical_device.c:
+    #    Clamp minMemoryMapAlignment to 4096 on iOS so 4 KiB-page Linux guests (HV_TLB_PAGE_BITS=12)
+    #    mapping large VirtIO-GPU Venus blobs on 4 KiB boundaries satisfy llama.cpp / ggml_tallocr
+    #    pinned-host alignment without requiring --no-host 1. Keep minPlacedMemoryMapAlignment at
+    #    os_page_size (16384) for host vm_remap.
+    kk_pdev = mesa_root / "src/kosmickrisp/vulkan/kk_physical_device.c"
+    if not kk_pdev.is_file():
+        raise RuntimeError(f"Missing expected file: {kk_pdev}")
+    ptxt = kk_pdev.read_text(encoding="utf-8")
+    if "HENGE_IOS_4K_MAP_ALIGN" not in ptxt:
+        ptxt = (
+            "#ifdef __APPLE__\n"
+            "#include <TargetConditionals.h>\n"
+            "#endif\n"
+        ) + ptxt
+        old_align = (
+            "      .maxViewportDimensions = {32768, 32768},\n"
+            "      .viewportBoundsRange = {-65536, 65536},\n"
+            "      .viewportSubPixelBits = 8,\n"
+            "      .minMemoryMapAlignment = os_page_size,\n"
+            "      .minTexelBufferOffsetAlignment = KK_MIN_TEXEL_BUFFER_ALIGNMENT,"
+        )
+        new_align = (
+            "      .maxViewportDimensions = {32768, 32768},\n"
+            "      .viewportBoundsRange = {-65536, 65536},\n"
+            "      .viewportSubPixelBits = 8,\n"
+            "#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE\n"
+            "      /* HENGE_IOS_4K_MAP_ALIGN: match 4 KiB Linux guest Venus blob mapping granularity */\n"
+            "      .minMemoryMapAlignment = 4096,\n"
+            "#else\n"
+            "      .minMemoryMapAlignment = os_page_size,\n"
+            "#endif\n"
+            "      .minTexelBufferOffsetAlignment = KK_MIN_TEXEL_BUFFER_ALIGNMENT,"
+        )
+        if old_align not in ptxt:
+            raise RuntimeError(f"Expected minMemoryMapAlignment block not found in {kk_pdev}")
+        kk_pdev.write_text(ptxt.replace(old_align, new_align, 1), encoding="utf-8")
+        print(f"[kk-patch] {kk_pdev}: clamped minMemoryMapAlignment to 4096 on iOS")
+
 
 def main() -> int:
     if len(sys.argv) != 2:

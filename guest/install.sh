@@ -532,9 +532,9 @@ fi
 
 cat <<'ZEOF' > /usr/local/bin/henge-gl-zink
 #!/bin/sh
-# Run OpenGL apps over Mesa Zink (Vulkan). Note: stock MoltenVK 1.4.2 lacks
-# robustness2.nullDescriptor required by Mesa 26 Zink; use default VirGL in
-# Hybrid 3D until KosmicKrisp (Metal 4) lands in Milestone 8.3.
+# Run OpenGL apps over Mesa Zink (Vulkan 1.4 via VirtIO-GPU Venus).
+# Use Hybrid 3D mode (for Xorg/Wayland DRI3) with KosmicKrisp (Metal 4, iOS 26+)
+# for full robustness2.nullDescriptor / OpenGL 3.3+ / ES 3.1+ support.
 set -eu
 export MESA_LOADER_DRIVER_OVERRIDE=zink
 exec "$@"
@@ -747,7 +747,19 @@ EOF
     printf '[henge-install] Installed OpenRC henge-xorg-autodetect.start.\n'
 fi
 
-# 11. Install automatic ttyAMA0 xterm-256color & DSR geometry sync helper (henge-resize)
+# 11. Install Mesa Zink helper (henge-gl-zink) & ttyAMA0 DSR geometry sync helper (henge-resize)
+cat <<'EOF' > "$BIN_DIR/henge-gl-zink"
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Run OpenGL apps over Mesa Zink (Vulkan 1.4 via VirtIO-GPU Venus).
+# Use Hybrid 3D mode (for Xorg/Wayland DRI3) with KosmicKrisp (Metal 4, iOS 26+)
+# for full robustness2.nullDescriptor / OpenGL 3.3+ / ES 3.1+ support.
+set -eu
+export MESA_LOADER_DRIVER_OVERRIDE=zink
+exec "$@"
+EOF
+chmod 0755 "$BIN_DIR/henge-gl-zink"
+
 cat <<'EOF' > "$BIN_DIR/henge-resize"
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later

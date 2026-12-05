@@ -277,7 +277,7 @@ struct GraphicsDisplayConfigSections: View {
             } header: {
                 Text("Display Adapter")
             } footer: {
-                Text("Applies to \(vmName). Choose VirGL 3D for hardware-accelerated ANGLE Metal desktops or 2D KMS for minimal RAM usage.")
+                Text("Applies to \(vmName). Choose Hybrid 3D for desktops, Vulkan 1.4, and Mesa Zink (DRI3); Venus-only skips ANGLE/VirGL for headless compute.")
             }
 
             Section("GPU Budget & Refresh Rate") {
@@ -379,11 +379,11 @@ struct GraphicsDisplayConfigSections: View {
                 : "VirGL 3D staged · Falls back seamlessly to Enhanced 2D KMS"
         case .hybrid3D:
             return henge_venus_has_vulkan_runtime()
-                ? "Recommended · VirGL ES 3.0 Desktop + Venus Vulkan 1.4 (\(HengeVMBridge.shared.activeVulkanIcdName))"
+                ? "Recommended · VirGL Desktop + Venus Vulkan 1.4 & Zink (\(HengeVMBridge.shared.activeVulkanIcdName))"
                 : "Dual-context VirGL + Venus 1.2 staged · Bundle MoltenVK.framework"
         case .venusVulkan:
             return henge_venus_has_vulkan_runtime()
-                ? "Dedicated Venus Vulkan 1.4 & Compute (\(HengeVMBridge.shared.activeVulkanIcdName)) · Skips ANGLE"
+                ? "Venus-only Vulkan 1.4 & Compute (\(HengeVMBridge.shared.activeVulkanIcdName)) · No VirGL/DRI3"
                 : "Venus Vulkan staged · Skips ANGLE on memory-tight VMs"
         }
     }
