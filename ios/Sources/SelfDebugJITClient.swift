@@ -14,7 +14,7 @@ enum GpuDisplayBackend: String, CaseIterable, Identifiable {
     case virtioGpu2D = "2D VirtIO-GPU KMS (EDID + Metal)"
     case virgl3D = "3D VirtIO-GPU VirGL (ANGLE Metal)"
     case hybrid3D = "Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)"
-    case venusVulkan = "Venus Vulkan + Zink (Compute / GL 3.3+)"
+    case venusVulkan = "Venus Vulkan 1.4 (MoltenVK / Compute)"
 
     var id: String { rawValue }
 

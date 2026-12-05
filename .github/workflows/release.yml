@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version tag to publish as a GitHub Pre-Release (e.g. v0.3.1)'
+        description: 'Version tag to publish as a GitHub Pre-Release (e.g. v0.4.0)'
         required: true
-        default: 'v0.3.1'
+        default: 'v0.4.0'
         type: string
 
 concurrency:
@@ -251,25 +251,22 @@ jobs:
           Built from commit \`${SHORT_SHA}\` on ${BUILD_DATE}. Full-system ARM64 (\`aarch64\`) multi-distro Linux virtualization on non-jailbroken iOS 18.0 – iOS 27+ devices without \`Hypervisor.framework\`.
 
           ### Highlights
-          - **Native OpenGL ES 3.0, \`wgpu\` GPU Rendering & VirGL 3D Metal Stability (\`v0.3.1\`):**
-            - **Native Guest OpenGL ES 3.0 & UBO Unlock:** Lifted \`virgl_caps_v1.max_uniform_blocks\` (\`12 -> 13\`) on \`GET_CAPSET\` so guest Mesa Gallium retains \`12\` UBO slots after reserving slot 0, natively enabling **OpenGL ES 3.0** (\`GLSL ES 3.00\`) and \`GL_ARB_uniform_buffer_object\` without \`MESA_*_OVERRIDE\` workarounds.
-            - **ANGLE Metal Integer Vertex Attribute Fix (\`wgpu\` / WordCraft):** Patched \`virglrenderer\` (\`use_integer()\` + GLES 3.0 \`signed/unsigned_int_bitmask\`) so pure integer vertex attributes (\`R32_UINT\` / \`MTLAttributeFormatUInt\`) bind to \`uvec4\`/\`ivec4\` shader inputs instead of \`float4\`, enabling GPU-accelerated \`wgpu\` apps on Apple Silicon Metal without CPU fallback.
-            - **Dedicated Shared Blit Context (\`egl_blit_ctx\`) & Safe Swapchain Resizes:** Isolated \`angle_blit_scanout_to_iosurface()\` onto its own shared ANGLE \`EGLContext\` with explicit \`glFlush()\` + \`glDisable(GL_SCISSOR_TEST)\`, added monotonic \`alloc_generation\` + pre-resize ANGLE binding teardown + immediate \`SET_SCANOUT\` re-blit, and keyed \`fb_metal.m\` texture caching on \`IOSurfaceGetID()\`.
-            - **ANGLE ES 3.0 Dual-Source Blend, Tiered Jetsam Floor & Diagnostics:** Disabled \`max_dual_source_render_targets\` + added \`VIRGL_OBJECT_BLEND\` remapping, added tiered Jetsam VRAM floors (\`320 MiB\` for \`> 16 MiB\` / \`64 MiB\` critical floor for \`<= 16 MiB\`), lifted \`ATTACH_BACKING\` to \`16,384\` entries, exempted 1D \`PIPE_BUFFER\` staging uploads from GPU VRAM caps, and added rate-limited \`GL_KHR_debug\` logging.
-          - **Watchdog, Rotation, Terminal & Multi-Boot Fixes (\`v0.3.1\`):**
-            - **Non-Blocking \`stderr\` Watchdog Fix (\`0x8BADF00D\`) & Async Terminal Responder:** Switched console-capture \`stderr\` forwarding to \`O_NONBLOCK\` + \`poll(POLLOUT)\` (closing on \`POLLHUP\`/\`EPIPE\` when StikDebug detaches) and coalesced \`SerialTerminalCanvasView\` responder updates asynchronously to prevent \`AttributeGraph\` re-entry stalls.
-            - **Ubuntu Rotation, \`simpledrm\` Isolation & \`ttyAMA0\` Repeat Keys:** Fixed rotation scanout cropping, isolated \`simpledrm\` from Xorg in \`guest/install.sh\`, eliminated \`ttyAMA0\` repeat-key double-firing, and gated \`num_scanouts = 2\` behind opt-in **Dual Scanout**.
-            - **Clean In-Session Restarts, LXQt Menus & Modern \`CIDATA\`:** Reset \`stop_requested = 0\` on VM restart, added \`lxqt-menu-data\`/\`lxmenu-data\`, \`lxqt-config\`, \`lxqt-runner\`, \`lxqt-notificationd\`, icon/font themes, and \`featherpad\` to \`guest/install.sh\`, and removed deprecated \`chpasswd.list\` from non-Alpine \`CIDATA\` seeds.
-          - **Safer Device RAM/CPU Presets & Input Bar Ergonomics (\`v0.3.1\`):**
-            - Tuned default device presets to stay cleanly inside Jetsam budgets (\`1.0 GiB / 2 vCPU\` on 4–6 GB iPhones, \`1.5 GiB / 4 vCPU\` on 8 GB Pro iPhones, \`3.0 GiB / 4 vCPU\` on entitled 12 GB iPhones, \`4.0 GiB / 6 vCPU\` on entitled M-Series iPads) with hardware-aware first-launch selection.
-            - Grouped the Mousepad / Split Deck toggle right beside Keyboard and Special Keys in the active-session top bar.
-          - **All \`v0.3.0\` Capabilities Included:** Two-Tier Metal GPU (Enhanced 2D VirtIO-GPU KMS + Async Zero-Copy VirGL 3D via ANGLE Metal + \`64 MiB\` LRU shader cache + \`120 Hz\` ProMotion / thermal pacing), 4-tab SwiftUI launcher with unified semantic status colors, Live Performance HUD, 3D Crash-Sentinel Recovery Banner, Wayland/X11 desktop installer, External USB-C/HDMI Metal scene, OLED Screen Saver, \`GCKeyboard\`/\`GCMouse\`, \`AVAudioSession\`, and native VT100 \`ttyAMA0\` terminal.
+          - **Hardware-Accelerated Vulkan 1.4 & Vulkan Compute via In-Process VirtIO-GPU Venus + MoltenVK \`v1.4.2\` (\`v0.4.0\`):**
+            - **VirtIO-GPU 1.2+ & Zero-Copy PCIe BAR 2 SHM Aperture:** Added 64-bit prefetchable PCIe BAR 2 (\`2 GiB\` \`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG\`), Zero-VA-Reservation Sparse Hostmem Table (\`HengeHostMemTable\` + wait-free \`blob_seq\` seqlock in \`core/mmu.c\`) with 3-step cross-vCPU TLB shootdown, \`CAPSET_VENUS\` (\`id=4\`), \`CREATE_BLOB\` / \`MAP_BLOB\` / \`UNMAP_BLOB\` / \`SET_SCANOUT_BLOB\` / \`ASSIGN_UUID\`, \`CTX_CREATE\` \`context_init\`, and per-\`(ctx_id, ring_idx)\` timeline fences.
+            - **In-Process \`virglrenderer 1.2.0\` Venus + Bundled \`MoltenVK.framework v1.4.2\`:** Wired direct in-process \`vkr_renderer\` dispatch (zero \`fork\`/\`exec\`, iOS-sandbox \`TMPDIR\` SHM fallback, \`8 MiB\` C11 worker stacks, and direct \`vkMapMemory()\` \`host_mem_ptr\` blob mapping for Apple Silicon UMA) backed by embedded dynamic \`MoltenVK.framework v1.4.2\` (Metal 3/4, iOS 18.0–27+).
+            - **Verified on Physical iPhone 16 Pro (Apple A18 Pro):**
+              - \`vulkaninfo --summary\` enumerates **\`Virtio-GPU Venus (Apple A18 Pro GPU)\`** (Vulkan \`1.4.307\`, \`Mesa 26.2.4\`) as a non-root user via \`renderD\` \`uaccess\`.
+              - \`vkcube\` renders smoothly at **54–56 FPS** in **Hybrid 3D** mode.
+              - \`llama-bench\` (\`ggml-vulkan\`, \`SmolLM2-135M Q4_K_M\`, \`-ngl 99 -fa 0 -t 2\`, \`512 MiB\` VRAM) runs full GPU compute at **\`3,491 tok/s\`** prompt (\`pp128\`) and **\`112 tok/s\`** token generation (\`tg64\`) with zero Metal watchdog timeouts.
+            - **iOS Lifecycle Safety & Jetsam Governance:** Added multi-threaded \`willResignActive\` \`vkQueueSubmit*\` pause gate (verified across 15+ rapid consecutive app-switcher transitions under live \`vkcube\` load with zero \`VK_ERROR_DEVICE_LOST\`), \`VK_EXT_memory_budget\` Jetsam clamping, \`CREATE_BLOB\`/\`MAP_BLOB\` VRAM ceiling diagnostics, and \`128 MiB\` persistent shader cache ceiling.
+            - **Dual-Context Graphics Modes & Guest Vulkan Tools:** Added **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** (recommended for desktop + Vulkan) and **Venus Vulkan 1.4 (MoltenVK / Compute)** (single-backend, skips ANGLE) display adapters, plus automatic \`vulkan-virtio\` / \`vulkan-tools\` installation and \`/dev/dri/renderD*\` \`TAG+="uaccess"\` rules in \`guest/install.sh\`. *(Note: Mesa Zink requires \`robustness2.nullDescriptor\`, planned with Metal 4 KosmicKrisp in Milestone 8.3.)*
+          - **All \`v0.3.1\` Capabilities Included:** Native guest OpenGL ES 3.0 + \`wgpu\` integer vertex support via ANGLE Metal, dedicated \`64 KiB\` host Engine log buffer, safe \`IOSurface\` swapchain resizes, tiered Jetsam VRAM floors, non-blocking \`stderr\` watchdog fix, USB-C/HDMI External Display (up to \`4K UHD\`), OLED Screen Saver, \`GCKeyboard\`/\`GCMouse\`, \`AVAudioSession\`, and native VT100 \`ttyAMA0\` terminal.
 
           ### Quick Setup (iOS 18.0+)
           1. Download and sign **\`HengeLinux-unsigned.ipa\`** with **SideStore** or **AltStore**.
           2. Open the **Machines** tab and tap **Download Distros & Firmware** to stream \`code.fd\`, \`vars.fd\`, and **Arch / Debian / Ubuntu / Fedora / Alpine / openSUSE** directly on-device (or import local \`.hvsparse\` / \`.qcow2\` / \`.iso\` files under **Images & Disks**).
           3. Turn on **LocalDevVPN** and tap **Enable JIT via StikDebug** in the **Machines** tab (on iOS 26+ TXM, stock \`universal.js\` or \`henge-jit.js\` works out of the box).
-          4. Pick **3D VirtIO-GPU VirGL (ANGLE Metal)** or **2D VirtIO-GPU KMS** in **Hardware**, then tap **Boot** in **Machines**. Run \`curl -fsSL http://10.0.2.4/.henge/guest-tools/install.sh | sudo sh && sudo henge-install-desktop --wayland\` (or \`--x11\`) inside Linux for one-command desktop setup. See [\`docs/SETUP.md\`](https://github.com/venim1103/henge-linux/blob/${RELEASE_TAG}/docs/SETUP.md) for full instructions."
+          4. Pick **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** (recommended; set **VRAM Ceiling** to \`512 MiB\` for LLM/compute workloads) or **2D VirtIO-GPU KMS** in **Hardware**, then tap **Boot** in **Machines**. Run \`curl -fsSL http://10.0.2.4/.henge/guest-tools/install.sh | sudo sh && sudo henge-install-desktop --wayland\` (or \`--x11\`) inside Linux for one-command desktop + Vulkan ICD setup. See [\`docs/SETUP.md\`](https://github.com/venim1103/henge-linux/blob/${RELEASE_TAG}/docs/SETUP.md) for full instructions."
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \

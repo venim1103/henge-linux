@@ -532,6 +532,9 @@ fi
 
 cat <<'ZEOF' > /usr/local/bin/henge-gl-zink
 #!/bin/sh
+# Run OpenGL apps over Mesa Zink (Vulkan). Note: stock MoltenVK 1.4.2 lacks
+# robustness2.nullDescriptor required by Mesa 26 Zink; use default VirGL in
+# Hybrid 3D until KosmicKrisp (Metal 4) lands in Milestone 8.3.
 set -eu
 export MESA_LOADER_DRIVER_OVERRIDE=zink
 exec "$@"

@@ -368,12 +368,12 @@ struct GraphicsDisplayConfigSections: View {
                 : "VirGL 3D staged · Falls back seamlessly to Enhanced 2D KMS"
         case .hybrid3D:
             return henge_venus_has_vulkan_runtime()
-                ? "VirGL ES 3.0 + In-Process Venus Vulkan 1.3/1.4 (MoltenVK)"
+                ? "Recommended · VirGL ES 3.0 Desktop + Venus Vulkan 1.4 (MoltenVK)"
                 : "Dual-context VirGL + Venus 1.2 staged · Bundle MoltenVK.framework"
         case .venusVulkan:
             return henge_venus_has_vulkan_runtime()
-                ? "Venus Vulkan 1.3/1.4 & Compute + Mesa Zink (ES 3.1 / GL 3.3+)"
-                : "Venus Vulkan + Zink staged · Skips ANGLE on memory-tight VMs"
+                ? "Dedicated Venus Vulkan 1.4 & Compute (MoltenVK) · Skips ANGLE"
+                : "Venus Vulkan staged · Skips ANGLE on memory-tight VMs"
         }
     }
 
@@ -384,7 +384,7 @@ struct GraphicsDisplayConfigSections: View {
     }
 }
 
-/// Dedicated per-VM Graphics & Display sheet for HengeLinux v0.3.0.
+/// Dedicated per-VM Graphics & Display sheet for HengeLinux v0.4.0.
 struct GraphicsDisplayConfigSheet: View {
     let vmName: String
     let distroTag: String

@@ -103,7 +103,7 @@ static void henge_on_vm_exit(int reason) {
                                                                 inDomains:NSUserDomainMask].firstObject;
         if (cachesURL != nil) {
             NSURL *shaderDir = [cachesURL URLByAppendingPathComponent:@"HengeShaders" isDirectory:YES];
-            NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.3.1";
+            NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.4.0";
             NSString *osVer = NSProcessInfo.processInfo.operatingSystemVersionString ?: @"ios";
             NSString *nsTag = [NSString stringWithFormat:@"henge-%@-%@", appVer, osVer];
             henge_shader_cache_init(shaderDir.path.fileSystemRepresentation,
@@ -953,7 +953,7 @@ static void henge_on_vm_exit(int reason) {
             : @"VirGL 3D (Venus staged)";
     } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_VENUS_VK) {
         gpuLabel = henge_venus_has_vulkan_runtime()
-            ? @"Venus Vulkan + Zink"
+            ? @"Venus Vulkan (MoltenVK)"
             : @"VirtIO-GPU 1.2 (Venus staged)";
     } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_VIRGL_3D) {
         gpuLabel = henge_virtio_gpu_has_virglrenderer()

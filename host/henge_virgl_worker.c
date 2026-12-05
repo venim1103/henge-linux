@@ -1550,6 +1550,15 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 uint64_t size = read_le64(node->payload + 24U);
                 resp_type = (uint32_t)henge_virtio_gpu_create_blob(
                     w->gpu, node->ctx_id, res_id, blob_mem, blob_flags, blob_id, size);
+                if (resp_type != HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->logged_c3d < 8U) {
+                    w->logged_c3d++;
+                    fprintf(stderr, "virgl-worker: CREATE_BLOB rejected (res=%u ctx=%u mem=%u flags=0x%x size=%llu resp=0x%x vram_used=%llu MiB cap=%u MiB avail=%llu MiB)\n",
+                            res_id, node->ctx_id, blob_mem, blob_flags,
+                            (unsigned long long)size, resp_type,
+                            (unsigned long long)(henge_virtio_gpu_vram_used_bytes(w->gpu) >> 20),
+                            w->vram_mib,
+                            (unsigned long long)(henge_available_memory_bytes() >> 20));
+                }
                 if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
                     node->backing_count > 0U && node->backing != NULL) {
                     (void)henge_virtio_gpu_attach_backing(w->gpu, res_id, node->backing, node->backing_count);
@@ -1625,9 +1634,17 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
 #if HENGE_WORKER_HAS_VIRGL && HENGE_WORKER_HAS_VIRGL_BLOBS
                     void *host_ptr = NULL;
                     uint64_t map_size = 0ULL;
-                    if (!w->virgl_initialized ||
-                        virgl_renderer_resource_map(res_id, &host_ptr, &map_size) != 0 ||
+                    int mrc = w->virgl_initialized
+                        ? virgl_renderer_resource_map(res_id, &host_ptr, &map_size)
+                        : -1;
+                    if (!w->virgl_initialized || mrc != 0 ||
                         host_ptr == NULL || map_size == 0ULL) {
+                        if (w->logged_c3d < 8U) {
+                            w->logged_c3d++;
+                            fprintf(stderr, "virgl-worker: MAP_BLOB virgl_map failed (res=%u off=0x%llx rc=%d ptr=%p sz=%llu)\n",
+                                    res_id, (unsigned long long)shm_off, mrc, host_ptr,
+                                    (unsigned long long)map_size);
+                        }
                         (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
                         resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
                     } else {
@@ -1642,6 +1659,12 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                             resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
                         } else if (w->on_hostmem_map != NULL &&
                                    w->on_hostmem_map(w->callback_opaque, res_id, shm_off, map_size, host_ptr, 0U, node->generation) != 0) {
+                            if (w->logged_c3d < 8U) {
+                                w->logged_c3d++;
+                                fprintf(stderr, "virgl-worker: MAP_BLOB hostmem_map failed (res=%u off=0x%llx sz=%llu)\n",
+                                        res_id, (unsigned long long)shm_off,
+                                        (unsigned long long)map_size);
+                            }
                             (void)virgl_renderer_resource_unmap(res_id);
                             (void)henge_virtio_gpu_unmap_blob(w->gpu, res_id);
                             resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
