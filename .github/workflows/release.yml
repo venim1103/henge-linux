@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version tag to publish as a GitHub Pre-Release (e.g. v0.4.0)'
+        description: 'Version tag to publish as a GitHub Pre-Release (e.g. v0.4.1)'
         required: true
-        default: 'v0.4.0'
+        default: 'v0.4.1'
         type: string
 
 concurrency:
@@ -274,22 +274,21 @@ jobs:
           Built from commit \`${SHORT_SHA}\` on ${BUILD_DATE}. Full-system ARM64 (\`aarch64\`) multi-distro Linux virtualization on non-jailbroken iOS 18.0 – iOS 27+ devices without \`Hypervisor.framework\`.
 
           ### Highlights
-          - **Hardware-Accelerated Vulkan 1.4 & Vulkan Compute via In-Process VirtIO-GPU Venus + MoltenVK \`v1.4.2\` (\`v0.4.0\`):**
-            - **VirtIO-GPU 1.2+ & Zero-Copy PCIe BAR 2 SHM Aperture:** Added 64-bit prefetchable PCIe BAR 2 (\`2 GiB\` \`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG\`), Zero-VA-Reservation Sparse Hostmem Table (\`HengeHostMemTable\` + wait-free \`blob_seq\` seqlock in \`core/mmu.c\`) with 3-step cross-vCPU TLB shootdown, \`CAPSET_VENUS\` (\`id=4\`), \`CREATE_BLOB\` / \`MAP_BLOB\` / \`UNMAP_BLOB\` / \`SET_SCANOUT_BLOB\` / \`ASSIGN_UUID\`, \`CTX_CREATE\` \`context_init\`, and per-\`(ctx_id, ring_idx)\` timeline fences.
-            - **In-Process \`virglrenderer 1.2.0\` Venus + Bundled \`MoltenVK.framework v1.4.2\`:** Wired direct in-process \`vkr_renderer\` dispatch (zero \`fork\`/\`exec\`, iOS-sandbox \`TMPDIR\` SHM fallback, \`8 MiB\` C11 worker stacks, and direct \`vkMapMemory()\` \`host_mem_ptr\` blob mapping for Apple Silicon UMA) backed by embedded dynamic \`MoltenVK.framework v1.4.2\` (Metal 3/4, iOS 18.0–27+).
-            - **Verified on Physical iPhone 16 Pro (Apple A18 Pro):**
-              - \`vulkaninfo --summary\` enumerates **\`Virtio-GPU Venus (Apple A18 Pro GPU)\`** (Vulkan \`1.4.307\`, \`Mesa 26.2.4\`) as a non-root user via \`renderD\` \`uaccess\`.
-              - \`vkcube\` renders smoothly at **54–56 FPS** in **Hybrid 3D** mode.
-              - \`llama-bench\` (\`ggml-vulkan\`, \`SmolLM2-135M Q4_K_M\`, \`-ngl 99 -fa 0 -t 2\`, \`512 MiB\` VRAM) runs full GPU compute at **\`3,491 tok/s\`** prompt (\`pp128\`) and **\`112 tok/s\`** token generation (\`tg64\`) with zero Metal watchdog timeouts.
-            - **iOS Lifecycle Safety & Jetsam Governance:** Added multi-threaded \`willResignActive\` \`vkQueueSubmit*\` pause gate (verified across 15+ rapid consecutive app-switcher transitions under live \`vkcube\` load with zero \`VK_ERROR_DEVICE_LOST\`), \`VK_EXT_memory_budget\` Jetsam clamping, \`CREATE_BLOB\`/\`MAP_BLOB\` VRAM ceiling diagnostics, and \`128 MiB\` persistent shader cache ceiling.
-            - **Dual-Context Graphics Modes & Guest Vulkan Tools:** Added **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** (recommended for desktop + Vulkan) and **Venus Vulkan 1.4 (MoltenVK / Compute)** (single-backend, skips ANGLE) display adapters, plus automatic \`vulkan-virtio\` / \`vulkan-tools\` installation and \`/dev/dri/renderD*\` \`TAG+="uaccess"\` rules in \`guest/install.sh\`. *(Note: Mesa Zink requires \`robustness2.nullDescriptor\`, planned with Metal 4 KosmicKrisp in Milestone 8.3.)*
-          - **All \`v0.3.1\` Capabilities Included:** Native guest OpenGL ES 3.0 + \`wgpu\` integer vertex support via ANGLE Metal, dedicated \`64 KiB\` host Engine log buffer, safe \`IOSurface\` swapchain resizes, tiered Jetsam VRAM floors, non-blocking \`stderr\` watchdog fix, USB-C/HDMI External Display (up to \`4K UHD\`), OLED Screen Saver, \`GCKeyboard\`/\`GCMouse\`, \`AVAudioSession\`, and native VT100 \`ttyAMA0\` terminal.
+          - **Metal 4 Mesa KosmicKrisp (\`26.3.1\`), Dual-ICD Vulkan Dispatcher & Mesa Zink (\`v0.4.1\`):**
+            - **Two-Stage iOS 26.0 Metal 4 \`KosmicKrisp.framework\`:** Cross-compiled Mesa \`26.3.1\` KosmicKrisp targeting \`arm64-apple-ios26.0\` (with iOS \`vm_map.h\`, \`os_proc_available_memory()\`, 4 KiB guest \`minMemoryMapAlignment = 4096\`, and strict \`nm -mu\` symbol auditing) and embedded alongside \`MoltenVK.framework v1.4.2\` via \`dlopen\`-only loading — preserving \`minos 18.0\` compatibility across iOS 18–27+.
+            - **Per-VM Dual-ICD Selector & Persistent Shader Cache:** Added **Vulkan Driver (Venus)** picker (\`Auto\` / \`MoltenVK (Metal 3)\` / \`KosmicKrisp (Metal 4 · iOS 26+)\`) that auto-selects KosmicKrisp on iOS 26+ Apple7+ GPUs and falls back seamlessly to MoltenVK on iOS 18–25, with \`Hybrid KK\` / \`Venus KK\` Live Performance HUD badges and a \`128 MiB\` persistent Mesa disk shader cache (\`Library/Caches/HengeShaders/kosmickrisp\`).
+            - **Verified on Physical iPhone 16 Pro (Apple A18 Pro, iOS 26+):**
+              - \`vulkaninfo --summary\` enumerates **\`Virtio-GPU Venus (Apple A18 Pro GPU)\`** (Vulkan \`1.4.307\`, \`minMemoryMapAlignment = 4096\`, \`nullDescriptor = true\`).
+              - \`llama-bench\` (\`ggml-vulkan\`, \`SmolLM2-135M Q4_K_M\`, \`-ngl 99 -fa 0 -t 2\`, \`512 MiB\` VRAM) unlocks integer dot-product kernels (\`int dot: 1\`) running out of the box at **\`3,215 tok/s\`** (\`pp128\`) and **\`185 tok/s\`** (\`tg64\`), or **\`3,716 tok/s\`** (\`pp128\`) and **\`299 tok/s\`** (\`tg64\`) with \`--no-host 1\` (**2.67× faster token generation** than MoltenVK \`112 tok/s\`).
+              - **Mesa Zink (\`henge-gl-zink\`):** Installed directly via \`guest/install.sh\` and verified in **Hybrid 3D** mode (\`zink Vulkan 1.4\` over KosmicKrisp, \`glxgears\` **51–60 FPS**; OpenGL 2.1 / GLES 2.0 cap while upstream KosmicKrisp lacks \`VK_EXT_custom_border_color\`, with default VirGL ANGLE Metal remaining the full ES 3.0 desktop path).
+              - \`vkcube\` renders at **51–56 FPS** and survives repeated App Switcher transitions with zero \`VK_ERROR_DEVICE_LOST\`; Venus-only (\`NO_VIRGL\`) mode skips VirGL 2D calls to eliminate \`attach_iov (rc=22)\` log noise.
+          - **All \`v0.4.0\` & \`v0.3.1\` Capabilities Included:** VirtIO-GPU 1.2+ with zero-copy \`2 GiB\` PCIe BAR 2 SHM aperture & sparse hostmem table, in-process \`virglrenderer 1.2.0\` Venus + bundled \`MoltenVK.framework v1.4.2\`, \`willResignActive\` \`vkQueueSubmit*\` pause gate, \`VK_EXT_memory_budget\` Jetsam clamping, native guest OpenGL ES 3.0 + \`wgpu\` integer vertex support via ANGLE Metal, USB-C/HDMI External Display (up to \`4K UHD\`), OLED Screen Saver, \`GCKeyboard\`/\`GCMouse\`, \`AVAudioSession\`, and native VT100 \`ttyAMA0\` terminal.
 
           ### Quick Setup (iOS 18.0+)
           1. Download and sign **\`HengeLinux-unsigned.ipa\`** with **SideStore** or **AltStore**.
           2. Open the **Machines** tab and tap **Download Distros & Firmware** to stream \`code.fd\`, \`vars.fd\`, and **Arch / Debian / Ubuntu / Fedora / Alpine / openSUSE** directly on-device (or import local \`.hvsparse\` / \`.qcow2\` / \`.iso\` files under **Images & Disks**).
           3. Turn on **LocalDevVPN** and tap **Enable JIT via StikDebug** in the **Machines** tab (on iOS 26+ TXM, stock \`universal.js\` or \`henge-jit.js\` works out of the box).
-          4. Pick **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** (recommended; set **VRAM Ceiling** to \`512 MiB\` for LLM/compute workloads) or **2D VirtIO-GPU KMS** in **Hardware**, then tap **Boot** in **Machines**. Run \`curl -fsSL http://10.0.2.4/.henge/guest-tools/install.sh | sudo sh && sudo henge-install-desktop --wayland\` (or \`--x11\`) inside Linux for one-command desktop + Vulkan ICD setup. See [\`docs/SETUP.md\`](https://github.com/venim1103/henge-linux/blob/${RELEASE_TAG}/docs/SETUP.md) for full instructions."
+          4. Pick **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** (recommended; \`Auto\` automatically selects **KosmicKrisp Metal 4** on iOS 26+ Apple7+ or **MoltenVK** on iOS 18–25; set **VRAM Ceiling** to \`512 MiB\` for LLM/compute workloads) or **2D VirtIO-GPU KMS** in **Hardware**, then tap **Boot** in **Machines**. Run \`curl -fsSL http://10.0.2.4/.henge/guest-tools/install.sh | sudo sh && sudo henge-install-desktop --wayland\` (or \`--x11\`) inside Linux for one-command desktop + Vulkan ICD + \`henge-gl-zink\` setup. See [\`docs/SETUP.md\`](https://github.com/venim1103/henge-linux/blob/${RELEASE_TAG}/docs/SETUP.md) for full instructions."
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" \

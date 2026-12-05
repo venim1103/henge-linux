@@ -1,6 +1,6 @@
-# HengeLinux (`v0.4.0`) Setup & Sideloading Guide
+# HengeLinux (`v0.4.1`) Setup & Sideloading Guide
 
-This guide walks through installing **`HengeLinux` `v0.4.0`** on a non-jailbroken iPhone or iPad (**iOS 18.0 – iOS 27+**), downloading or importing ARM64 Linux distributions, enabling JIT with **StikDebug** + **LocalDevVPN**, configuring **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan 1.4 via MoltenVK)**, **VirGL 3D Metal (ANGLE)**, or **2D VirtIO-GPU KMS**, installing an **LXQt Wayland or X11** graphical desktop with Vulkan ICD tooling, and using **USB-C / HDMI External Displays**, hardware keyboards/mice, and the **Safari OAuth / WebDAV** guest bridge.
+This guide walks through installing **`HengeLinux` `v0.4.1`** on a non-jailbroken iPhone or iPad (**iOS 18.0 – iOS 27+**), downloading or importing ARM64 Linux distributions, enabling JIT with **StikDebug** + **LocalDevVPN**, configuring **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan 1.4 via Metal 4 KosmicKrisp / MoltenVK)**, **VirGL 3D Metal (ANGLE)**, or **2D VirtIO-GPU KMS**, installing an **LXQt Wayland or X11** graphical desktop with Vulkan ICD and Mesa Zink tooling, and using **USB-C / HDMI External Displays**, hardware keyboards/mice, and the **Safari OAuth / WebDAV** guest bridge.
 
 ---
 
@@ -8,7 +8,7 @@ This guide walks through installing **`HengeLinux` `v0.4.0`** on a non-jailbroke
 
 | File | Required | Where to Download | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`HengeLinux-unsigned.ipa`** | **Yes** | [Releases (`v0.4.0`)](https://github.com/venim1103/henge-linux/releases) *(or [Nightly (`latest-ipa`)](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/HengeLinux-unsigned.ipa))* | iOS `18.0+` app (`HengeLinux.app`) + embedded JIT helper extension (`HengeLinuxJITExtension.appex`) + static `ANGLE` / `libepoxy` / `libvirglrenderer` (in-process Venus) + dynamic `MoltenVK.framework v1.4.2` |
+| **`HengeLinux-unsigned.ipa`** | **Yes** | [Releases (`v0.4.1`)](https://github.com/venim1103/henge-linux/releases) *(or [Nightly (`latest-ipa`)](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/HengeLinux-unsigned.ipa))* | iOS `18.0+` app (`HengeLinux.app`) + embedded JIT helper extension (`HengeLinuxJITExtension.appex`) + static `ANGLE` / `libepoxy` / `libvirglrenderer` (in-process Venus) + dynamic `MoltenVK.framework v1.4.2` & `KosmicKrisp.framework` (Mesa `26.3.1` Metal 4) |
 | **`code.fd` & `vars.fd`** | **Yes** *(One-Time)* | In-app (**Machines → Download Distros & Firmware**) or [Releases](https://github.com/venim1103/henge-linux/releases) | 64 MiB TianoCore EDK2 AArch64 UEFI firmware + NVRAM template (automatically shared in `Documents/Firmware/` across all VMs) |
 | **Linux Disk / Cloud / ISO Image** | **Yes** | In-app **Distro & Firmware Gallery**, [`archlinux.hvsparse`](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/archlinux.hvsparse), or any official ARM64 `.qcow2` / `.img` / `.iso` | Pre-built Arch Linux image (~294 MiB) or any unmodified official ARM64 Linux cloud image or Live/Netinstall ISO |
 | **`henge-jit.js`** | **Optional** *(iOS 26+ TXM)* | [`ios/Resources/henge-jit.js`](https://raw.githubusercontent.com/venim1103/henge-linux/main/ios/Resources/henge-jit.js) | Optional custom GDB RSP script for iOS 26/27+ TXM (stock StikDebug `universal.js` works out of the box; iOS 18 needs no script) |
@@ -75,13 +75,14 @@ Open the **Hardware** tab to tune the selected VM:
    - Pick a device preset (**iPhone (4–6 GB)**: `1.0 GiB / 2 vCPU`, **iPhone Pro (8 GB)**: `1.5 GiB / 4 vCPU`, **iPhone 12 GB Pro / Duo (Entitled)**: `3.0 GiB / 4 vCPU`, **M-Series iPad Pro (Entitled)**: `4.0 GiB / 6 vCPU`) or adjust **Virtual CPUs** (`1`–`8`) and **Guest RAM** (`512`–`10,240 MiB` via slider, stepper, or `1G` / `1.5G` / `2G` / `3G` / `4G` pills — automatically selecting the **Custom** profile when customized).
    - Check the stacked **Jetsam Memory Breakdown Bar** (Guest RAM + JIT Pool + GPU Reserve + Free Margin against live `os_proc_available_memory()`).
 2. **Display Adapter:**
-   - **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** *(Recommended)*: Dual-context VirtIO-GPU 1.2+ combining ANGLE Metal VirGL ES 3.0 for desktop compositors/OpenGL with in-process **VirtIO-GPU Venus Vulkan 1.4 (`MoltenVK v1.4.2`)** over a zero-copy `2 GiB` PCIe BAR 2 SHM window for native Vulkan graphics (`vkcube`) and GPU compute (`llama-bench` / `ggml-vulkan`).
-   - **Venus Vulkan 1.4 (MoltenVK / Compute):** Dedicated single-backend Venus Vulkan 1.4 mode that skips ANGLE initialization to save host RAM on compute/headless VMs.
+   - **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** *(Recommended)*: Dual-context VirtIO-GPU 1.2+ combining ANGLE Metal VirGL ES 3.0 for desktop compositors/DRI3 with in-process **VirtIO-GPU Venus Vulkan 1.4 (`KosmicKrisp` Metal 4 on iOS 26+ Apple7+ / `MoltenVK v1.4.2` on iOS 18–25)** over a zero-copy `2 GiB` PCIe BAR 2 SHM window for native Vulkan graphics (`vkcube`), Mesa Zink (`henge-gl-zink`), and GPU compute (`llama-bench` / `ggml-vulkan`).
+   - **Venus Vulkan 1.4 (Compute / No VirGL):** Dedicated single-backend Venus Vulkan 1.4 mode that skips ANGLE/VirGL initialization to save host RAM on headless/compute VMs (no Xorg/Wayland VirGL/DRI3).
    - **3D VirtIO-GPU VirGL (ANGLE Metal):** Hardware-accelerated OpenGL ES 3.0 / VirGL 3D on Apple Silicon Metal via zero-copy `IOSurfaceRef` + `MTLSharedEvent` swapchains, persistent `128 MiB` Metal shader cache, and automatic 5-frame crash recovery fallback.
    - **2D VirtIO-GPU KMS (EDID + Metal):** Native `/dev/dri/card0` KMS with alpha-blended Metal hardware cursor, dirty-rect partial uploads, and dynamic EDID 1.4 resolutions (`1024×768` portrait / widescreen landscape / up to `4K UHD` external) with minimal RAM overhead.
    - **2D UEFI GOP (Metal):** Universal `simpledrm`/`efifb` framebuffer — ideal for initial Ubuntu Cloud boots before `linux-modules-extra` (`virtio-gpu.ko`) is installed.
-3. **GPU Budget, Refresh Rate & External Display:**
-   - Set **VRAM Ceiling** (`Auto`, `256`, `512`, or `1,024 MiB` — set **`512 MiB`** when running Vulkan LLM/compute workloads such as `llama-bench`), **Target Refresh Rate** (`30 Hz`, `60 Hz`, or `120 Hz` ProMotion with automatic thermal step-down), **External Resolution** (`Auto`, `720p`, `900p`, `1080p`, `1440p`, `4K UHD`), **Dual Scanout (Extended Mode)**, **OLED Screen Saver Auto-Dim**, and **Clear Metal Shader Cache**.
+3. **Vulkan Driver, GPU Budget, Refresh Rate & External Display:**
+   - **Vulkan Driver (Venus)** *(shown in Hybrid 3D / Venus modes)*: Pick **`Auto (Recommended)`** (selects **KosmicKrisp Metal 4** on iOS 26+ Apple7+ GPUs — HUD displays **`Hybrid KK` / `Venus KK`** — or **MoltenVK Metal 3** on iOS 18–25), **`MoltenVK (Metal 3)`**, or **`KosmicKrisp (Metal 4 · iOS 26+)`**.
+   - Set **VRAM Ceiling** (`Auto`, `256`, `512`, or `1,024 MiB` — set **`512 MiB`** when running Vulkan LLM/compute workloads such as `llama-bench`), **Target Refresh Rate** (`30 Hz`, `60 Hz`, or `120 Hz` ProMotion with automatic thermal step-down), **External Resolution** (`Auto`, `720p`, `900p`, `1080p`, `1440p`, `4K UHD`), **Dual Scanout (Extended Mode)**, **OLED Screen Saver Auto-Dim**, and **Clear Metal Shader Cache** (clears both ANGLE and KosmicKrisp Mesa disk caches).
 4. **Virtual Devices:**
    - Defaults to **VirtIO Input = On** (native `/dev/input/event*` keyboard with `EV_REP` autorepeat + absolute tablet), **USB 3.0 xHCI = Off** (avoids legacy xHCI initrd stalls), and **ACPI SPCR Serial Console = On**.
 5. Return to **Machines** and tap **Boot**:
@@ -103,13 +104,15 @@ Open the **Hardware** tab to tune the selected VM:
    sudo reboot
    ```
    - Automatically installs desktop packages and Mesa Venus Vulkan ICDs (`vulkan-virtio` / `mesa-vulkan-drivers` + `vulkan-tools`) via the distro's native package manager (`pacman`, `apt-get`, `dnf`, `zypper`, `apk`, `xbps`), installs `linux-modules-extra` on Ubuntu for VirtIO-GPU KMS/3D, grants non-root `/dev/dri/renderD*` `uaccess`, and enables `henge-xorg-autodetect` so switching between 2D GOP, 2D KMS, VirGL 3D, and Hybrid 3D works cleanly across reboots.
-2. **Verifying Vulkan 1.4 & GPU Compute (`Hybrid 3D`):**
+2. **Verifying Vulkan 1.4, GPU Compute & Mesa Zink (`Hybrid 3D`):**
    ```sh
-   vulkaninfo --summary   # Should list: Virtio-GPU Venus (Apple ... GPU)
-   vkcube                 # Hardware-accelerated Vulkan 1.4 rendering
+   vulkaninfo --summary                         # Should list: Virtio-GPU Venus (Apple ... GPU)
+   vkcube                                       # Hardware-accelerated Vulkan 1.4 rendering
+   henge-gl-zink glxinfo -B | grep -iE 'vendor|renderer|version'  # Mesa Zink over KosmicKrisp (iOS 26+)
+   henge-gl-zink glxgears                       # Vulkan-backed OpenGL via Zink
    ```
-   - **For `llama.cpp` / `ggml-vulkan` compute:** Set **VRAM Ceiling** to `512 MiB` (or higher on 12–16 GB devices) and pass **`-ngl 99 -fa 0 -t 2`** (disable Flash Attention because MoltenVK does not expose Vulkan cooperative matrices).
-   - **Note on Mesa Zink (`henge-gl-zink`):** Stock `MoltenVK v1.4.2` does not yet implement `robustness2.nullDescriptor`, which Mesa 26 Zink requires. Keep default VirGL for OpenGL/desktop rendering in **Hybrid 3D**; full Zink support is targeted for Milestone 8.3 with **KosmicKrisp (Metal 4)** on iOS 26+.
+   - **For `llama.cpp` / `ggml-vulkan` compute:** Set **VRAM Ceiling** to `512 MiB` (or higher on 12–16 GB devices) and pass **`-ngl 99 -fa 0 -t 2`**. On iOS 26+ Apple7+ with **KosmicKrisp**, `int dot: 1` is enabled automatically (`~3,215 tok/s` `pp128` / `~185 tok/s` `tg64` out of the box on A18 Pro); add **`--no-host 1`** for peak generation throughput (`~3,716 tok/s` `pp128` / `~299 tok/s` `tg64`).
+   - **Note on Mesa Zink (`henge-gl-zink`):** Requires **Hybrid 3D** (for Xorg/Wayland DRI3) and **KosmicKrisp (iOS 26+)** (`MoltenVK v1.4.2` lacks `robustness2.nullDescriptor`). Current Mesa `26.3.1` KosmicKrisp exposes Zink up to OpenGL `2.1` / ES `2.0` (awaiting upstream `VK_EXT_custom_border_color`); default VirGL (ANGLE Metal) remains the full OpenGL ES 3.0 desktop path.
 3. **Input in Desktop Mode:**
    - **Touch:** Tap to click, 1-finger press-and-hold/drag to select or move windows, 2-finger tap to right-click, 2-finger scroll, or open the 6×3 **Split Deck** trackpad (docks side-by-side in landscape).
    - **Hardware Keyboard & Mouse:** USB-C and Bluetooth keyboards/mice work immediately via `GCKeyboard`/`GCMouse` (even while the OLED Screen Saver is active).

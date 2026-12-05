@@ -41,8 +41,8 @@ henge-linux/
 │   └── henge_cidata.{h,c}          # In-app 2 MiB FAT16 CIDATA NoCloud cloud-init seed generator (POSIX /bin/sh compatible)
 ├── tools/
 │   └── hvsparse.c                  # Upstream-compatible "HVSPARSE" streaming [offset, len] extent packer/unpacker
-├── ios/                            # XcodeGen iOS 18.0–27+ SwiftUI app + embedded JIT helper extension (links libhengelinux.a + ANGLE/epoxy/virglrenderer + MoltenVK.framework)
-│   ├── project.yml                 # Generates HengeLinux.xcodeproj (v0.4.0, iOS 18.0+, multi-scene External Display, indirect input, 3D GPU static libs + MoltenVK)
+├── ios/                            # XcodeGen iOS 18.0–27+ SwiftUI app + embedded JIT helper extension (links libhengelinux.a + ANGLE/epoxy/virglrenderer + MoltenVK/KosmicKrisp)
+│   ├── project.yml                 # Generates HengeLinux.xcodeproj (v0.4.1, iOS 18.0+, multi-scene External Display, indirect input, 3D GPU static libs + MoltenVK + KosmicKrisp)
 │   ├── HengeLinux.entitlements     # increased-memory-limit, extended-virtual-addressing & group.io.hengelinux.shared
 │   ├── Resources/
 │   │   └── henge-jit.js            # StikDebug / LLDB GDB RSP brk #0x69 / #0xf00d TXM page-blessing script (CI also stages static aarch64 henge-guest-agent)
@@ -76,8 +76,10 @@ henge-linux/
 │   ├── sync_upstream.sh            # Initializes/fetches ammaarreshi/WindowsiOS and runs apply_upstream_patches.py
 │   ├── apply_upstream_patches.py   # Idempotently patches share.c, fb_metal.m, fb_display.c, audio_mac.c, jit_region.c, sysreg.c, translate.c (commpage check), dispatch.c, virtio_input/blk/gpu, xhci.c, acpi.c, winvirt.c, winvm.c
 │   ├── build_ios_deps.sh           # Cross-compiles iOS 18.0+ arm64 static deps (libffi, glib, libslirp, libintl, libpcre2-8, libzstd)
-│   ├── build_ios_gpu_deps.sh       # Cross-compiles & smoke-tests iOS 18.0+ arm64 static 3D GPU stack (ANGLE Metal, libepoxy 1.5.10, libvirglrenderer 1.2.0)
-│   ├── patch_gpu_deps.py           # Deterministic iOS 18.0 patches for ANGLE, libepoxy, and libvirglrenderer
+│   ├── build_ios_gpu_deps.sh       # Cross-compiles & smoke-tests iOS 18.0+ arm64 static 3D GPU stack (ANGLE Metal, libepoxy 1.5.10, libvirglrenderer 1.2.0) + MoltenVK v1.4.2
+│   ├── patch_gpu_deps.py           # Deterministic iOS 18.0 patches for ANGLE, libepoxy, and libvirglrenderer (in-process Venus)
+│   ├── build_ios_kosmickrisp.sh    # Two-stage host mesa_clc/vtn_bindgen2/kk_clc + arm64-apple-ios26.0 KosmicKrisp.framework (Mesa 26.3.1 Metal 4) cross-builder & nm -mu auditor
+│   ├── patch_kosmickrisp.py        # Deterministic iOS 26.0 patches for Mesa KosmicKrisp (vm_map.h, os_proc_available_memory, WSI guards, 4 KiB minMemoryMapAlignment)
 │   ├── make_icon.swift             # CoreGraphics procedural iOS dark-grey app icon generator
 │   ├── build_guest_image.sh        # Parameterized multi-distro image builder (arch, debian, alpine, void)
 │   ├── build_prebuilt_archlinux_arm64.sh # Headless GPT+FAT32 ESP+ext4 Arch Linux ARM64 rootfs & hvsparse image builder (< 2 GiB)
@@ -89,7 +91,7 @@ henge-linux/
 │   ├── HengeLinux v3.0 GPU Architecture.pdf # Phase 7 / v0.3.0 GPU architecture blueprint
 │   ├── VULKAN_GPU_ARCHITECTURE.md  # Phase 8 / v0.4.0–v0.5.0 Vulkan 1.3/1.4, Compute & Higher OpenGL (Venus + MoltenVK/KosmicKrisp + Zink) blueprint
 │   ├── RESEARCH.md                 # Deep technical review of WindowsiOS and 6 Linux-on-iOS architectures
-│   └── SETUP.md                    # Step-by-step v0.4.0 SideStore/AltStore, StikDebug, Hybrid 3D / Vulkan 1.4, multi-distro & troubleshooting guide
+│   └── SETUP.md                    # Step-by-step v0.4.1 SideStore/AltStore, StikDebug, Hybrid 3D / KosmicKrisp Vulkan 1.4 / Zink, multi-distro & troubleshooting guide
 └── .github/workflows/
     ├── ci.yml                      # Linux unit tests (zstd+musl), static aarch64 guest agent build, macOS iOS 18.0 .ipa build & Nightly release
     ├── prebuilt-guest-image.yml    # Parameterized ubuntu-24.04-arm guest builder (arch/debian/alpine/void) publishing to Nightly (latest-ipa)
@@ -403,17 +405,18 @@ Empirical probing on Apple A18 Pro (`fecd18f`) confirmed ANGLE Metal (`ANGLE 2.1
   - `llama-bench` (`ggml-vulkan`, `SmolLM2-135M Q4_K_M`, `-ngl 99 -fa 0 -t 2`, `512 MiB` VRAM) executes full GPU compute at **`3,490.85 ± 123.49 tok/s`** (`pp128`) and **`111.82 ± 7.06 tok/s`** (`tg64`) with zero Metal watchdog timeouts.
   - 15+ consecutive rapid App Switcher `willResignActive` / `didBecomeActive` cycles under live `vkcube` load complete with zero `VK_ERROR_DEVICE_LOST` or Jetsam kills; intentional over-budget `99 MiB` allocation under `256 MiB` VRAM ceiling returned OOM cleanly without Jetsam termination. *(Confirmed stock MoltenVK `1.4.2` lacks `robustness2.nullDescriptor` required by Mesa 26 Zink; Zink remains targeted for Milestone 8.3 KosmicKrisp.)*
 
-#### Milestone 8.3 (Phase 4C — `v0.4.5` / `v0.5.0` Target) — Metal 4 KosmicKrisp Fast Path & Guest Mesa Zink (iOS 26.0+)
-*Target: Khronos-conformant Vulkan 1.4, OpenGL ES 3.1+ compute, and Desktop OpenGL 3.3–4.x on iOS 26+ Apple7+ devices.*
+#### Milestone 8.3 (Phase 4C — `v0.4.1` Shipped / `v0.5.0` Follow-Up) — Metal 4 KosmicKrisp Fast Path & Guest Mesa Zink (iOS 26.0+)
+*Target: Metal 4 Vulkan 1.4 fast path (`int dot: 1`), persistent Mesa shader caching, and Mesa Zink on iOS 26+ Apple7+ devices while keeping iOS 18.0 compatibility.*
 
-- [ ] **Two-Stage `KosmicKrisp.framework` Build (`scripts/build_ios_gpu_deps.sh`, `scripts/patch_gpu_deps.py`, `ios/project.yml`):**
-  - Stage 1: build host-native `mesa_clc` (Homebrew `llvm 20.1.8+`, `libclc`, `spirv-llvm-translator`, `spirv-tools`, strictly build-time — never bundled).
-  - Stage 2: cross-compile `KosmicKrisp.framework` (`arm64-apple-ios26.0`, weak-linked Metal 4 so `.ipa` launches cleanly on iOS 18–25) and embed alongside `MoltenVK.framework`.
-- [ ] **Dynamic Backend Dispatch & Disk Pipeline Cache (`host/henge_virgl_worker.c`, `host/henge_gpu_surface.c`, `GraphicsAndTelemetryUI.swift`):**
-  - Runtime picker (`Auto` / `MoltenVK` / `KosmicKrisp [iOS 26+]`) auto-selecting `@rpath/KosmicKrisp.framework/KosmicKrisp` when `@available(iOS 26.0, *)` and `device.supportsFamily(.apple7)` hold.
-  - Persist `MTLBinaryArchive` / `MTL4Archive` caches inside `Library/Caches/HengeShaders/` to eliminate cold-start shader compilation stalls.
-- [ ] **Guest Mesa Zink Integration (`guest/install.sh`):**
-  - Provide `henge-gl-zink` wrapper (`MESA_LOADER_DRIVER_OVERRIDE=zink`), enable CPU triangle-fan lowering on KosmicKrisp, selectively expose `VK_EXT_custom_border_color`, and expose opt-in `MESA_KK_EXPERIMENTAL=soft_fp64` toggle for OpenGL 4.0+ workloads.
-- **Phase 4C Exit Gate (Physical iPhone A18 Pro / M-Series iPad on iOS 26/27):**
-  - `glxinfo -B` / `es2_info` under Zink exposes **OpenGL ES 3.1** (compute/SSBOs) and **OpenGL 3.3+ Core** (scaling toward 4.3–4.6 as upstream KosmicKrisp XFB & mesh-shader GS/TS mature).
-  - Blender's Vulkan viewport renders hardware-accelerated frames inside Arch/Ubuntu ARM64; Chromium `--use-angle=vulkan` WebGL2 validated empirically against Mesa `26.3+` KosmicKrisp.
+- [x] **Two-Stage `KosmicKrisp.framework` Build (`scripts/build_ios_kosmickrisp.sh`, `scripts/patch_kosmickrisp.py`, `ios/project.yml`, `.github/workflows/{ci,release}.yml`, `THIRD_PARTY_NOTICES.md`):**
+  - Stage 1: builds host-native `mesa_clc`, `vtn_bindgen2`, and `kk_clc` from pinned `mesa-26.3.1.tar.xz` (SHA256 verified) using Homebrew `llvm`, `libclc`, `spirv-llvm-translator`, and `spirv-tools` (build-time only).
+  - Stage 2: cross-compiles `KosmicKrisp.framework` (`arm64-apple-ios26.0`, `-Dllvm=disabled`, `vm_map.h`, `os_proc_available_memory()`, `CAMetalLayer` iOS guards, `minMemoryMapAlignment = 4096`), audits `nm -mu` for zero non-weak unresolved symbols, caches under `ios-arm64-kosmickrisp-ios26`, and embeds alongside `MoltenVK.framework` (`dlopen`-only, preserving `minos 18.0` on `HengeLinux`).
+- [x] **Dynamic Dual-ICD Dispatch & Mesa Disk Shader Cache (`host/henge_virgl_worker.{h,c}`, `host/henge_virtio_gpu.{h,c}`, `ios/Sources/HengeVMBridge.{h,mm}`, `GraphicsAndTelemetryUI.swift`, `SelfDebugJITClient.swift`, `VMStore.swift`, `HengeLinuxApp.swift`, `tests/test_core.c`):**
+  - Added mutex-protected dual-ICD dispatcher (`Auto` / `MoltenVK` / `KosmicKrisp`) resolving `vk_icdGetInstanceProcAddr` + `vkGetInstanceProcAddr`, auto-selecting `@rpath/KosmicKrisp.framework/KosmicKrisp` when `@available(iOS 26.0, *)` and `device.supportsFamily(.apple7)` hold, with `Hybrid KK` / `Venus KK` HUD labels and `NO_VIRGL` 2D resource guards (`henge_virtio_gpu_resource_is_blob()`).
+  - Configured `MESA_SHADER_CACHE_DIR` (`Library/Caches/HengeShaders/kosmickrisp`, `128M` cap) included in shader cache size/clear telemetry.
+- [x] **Guest Mesa Zink Helper & Phase 4C (`v0.4.1`) Hardware Verification (Physical iPhone 16 Pro / Apple A18 Pro, iOS 26+, 2026-12-05):**
+  - Installed `/usr/local/bin/henge-gl-zink` directly from `guest/install.sh` and verified `zink Vulkan 1.4` over KosmicKrisp in **Hybrid 3D** (`glxgears` **50.7–59.8 FPS**; capped at GL `2.1` / ES `2.0` until upstream KosmicKrisp exposes `VK_EXT_custom_border_color`).
+  - Verified `vulkaninfo --summary` (`1.4.307`, `minMemoryMapAlignment = 4096`, `nullDescriptor = true`), `llama-bench` (`int dot: 1`, default **`3,215 tok/s`** `pp128` / **`185 tok/s`** `tg64`, `--no-host 1` **`3,716 tok/s`** `pp128` / **`299 tok/s`** `tg64` — **2.67×** faster generation than MoltenVK), and `vkcube` app-switcher stress with zero `VK_ERROR_DEVICE_LOST`.
+- [ ] **Phase 4C+ (`v0.5.0` Future Enhancements):**
+  - Wire tiled zero-copy `VK_EXT_external_memory_metal` scanout export in `SET_SCANOUT_BLOB`.
+  - Track upstream Mesa KosmicKrisp `VK_EXT_custom_border_color`, `VK_EXT_transform_feedback`, mesh-shader GS/TS, and opt-in `MESA_KK_EXPERIMENTAL=soft_fp64` to unlock **OpenGL ES 3.1+** and **OpenGL 3.3–4.x** under Mesa Zink (Blender Vulkan viewport & Chromium `--use-angle=vulkan`).
