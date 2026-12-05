@@ -1378,7 +1378,7 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
                     w->gpu, node->cmd_type, node->ctx_id, res_id, 0U, rw, rh, fmt, NULL, 0U);
 #if HENGE_WORKER_HAS_VIRGL
-                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized) {
+                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized && w->enable_virgl) {
                     struct virgl_renderer_resource_create_args args;
                     memset(&args, 0, sizeof(args));
                     args.handle = res_id;
@@ -1466,6 +1466,7 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             uint32_t res_id = (node->payload != NULL && node->payload_len >= 4U)
                 ? read_le32(node->payload)
                 : 0U;
+            bool was_blob = henge_virtio_gpu_resource_is_blob(w->gpu, res_id);
             bool was_mapped = henge_virtio_gpu_resource_is_mapped(w->gpu, res_id, NULL, NULL);
             bool was_scanout0 = (res_id != 0U &&
                                  res_id == henge_virtio_gpu_scanout_resource(w->gpu, 0U));
@@ -1497,7 +1498,8 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
                 w->gpu, node->cmd_type, node->ctx_id, res_id, 0U, 0U, 0U, 0U, NULL, 0U);
 #if HENGE_WORKER_HAS_VIRGL
-            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized) {
+            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized &&
+                (w->enable_virgl || was_blob)) {
 #if HENGE_WORKER_HAS_VIRGL_BLOBS
                 if (was_mapped) {
                     (void)virgl_renderer_resource_unmap(res_id);
@@ -1509,6 +1511,8 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 virgl_iov_replace(w, res_id, NULL, 0);
                 virgl_renderer_resource_unref(res_id);
             }
+#else
+            (void)was_blob;
 #endif
             write_ctrl_hdr(stack_resp, resp_type, node->flags, node->fence_id, node->ctx_id, node->ring_idx);
             break;
@@ -1758,7 +1762,9 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             if (henge_virtio_gpu_attach_backing(w->gpu, res_id, node->backing, node->backing_count) == 0) {
                 resp_type = HENGE_VIRTIO_GPU_RESP_OK_NODATA;
 #if HENGE_WORKER_HAS_VIRGL
-                if (w->virgl_initialized && node->backing_count > 0U && node->backing != NULL) {
+                if (w->virgl_initialized &&
+                    (w->enable_virgl || henge_virtio_gpu_resource_is_blob(w->gpu, res_id)) &&
+                    node->backing_count > 0U && node->backing != NULL) {
                     struct iovec *iovs = calloc((size_t)node->backing_count, sizeof(*iovs));
                     if (iovs != NULL) {
                         int valid_iovs = 0;
@@ -1804,7 +1810,9 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
             resp_type = (uint32_t)henge_virtio_gpu_process_ctrl(
                 w->gpu, node->cmd_type, node->ctx_id, res_id, 0U, 0U, 0U, 0U, NULL, 0U);
 #if HENGE_WORKER_HAS_VIRGL
-            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized) {
+            bool detach_virgl = w->virgl_initialized &&
+                (w->enable_virgl || henge_virtio_gpu_resource_is_blob(w->gpu, res_id));
+            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && detach_virgl) {
                 struct iovec *detached = NULL;
                 int detached_n = 0;
                 virgl_renderer_resource_detach_iov((int)res_id, &detached, &detached_n);
@@ -1829,7 +1837,7 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                     ? HENGE_VIRTIO_GPU_RESP_OK_NODATA
                     : HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
 #if HENGE_WORKER_HAS_VIRGL
-                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized) {
+                if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && w->virgl_initialized && w->enable_virgl) {
                     struct virgl_box box = { .x = rx, .y = ry, .z = 0U, .w = rw, .h = rh, .d = 1U };
                     (void)virgl_renderer_transfer_write_iov(
                         res_id, 0U, 0, 0U, 0U, &box, off, NULL, 0U);

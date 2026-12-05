@@ -331,6 +331,8 @@ int henge_virtio_gpu_set_blob_host_ptr(HengeVirtioGpuDevice *dev,
                                        uint32_t resource_id,
                                        void *host_ptr,
                                        uint64_t size);
+bool henge_virtio_gpu_resource_is_blob(const HengeVirtioGpuDevice *dev,
+                                       uint32_t resource_id);
 bool henge_virtio_gpu_resource_is_mapped(const HengeVirtioGpuDevice *dev,
                                          uint32_t resource_id,
                                          uint64_t *out_offset,

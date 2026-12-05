@@ -2036,6 +2036,22 @@ static void test_phase8_milestone83_dual_icd_selector(void) {
     /* Non-iOS host returns None cleanly. */
     HENGE_CHECK(henge_venus_prepare_active_icd() == HENGE_VK_ICD_ACTIVE_NONE);
     HENGE_CHECK(strcmp(henge_venus_active_icd_name(), "None") == 0);
+
+    /* 5. henge_virtio_gpu_resource_is_blob() distinguishes 2D resources from Venus blobs (NO_VIRGL guard). */
+    HengeVirtioGpuConfig bcfg;
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_VENUS_VK, 64U, &bcfg) == 0);
+    HengeVirtioGpuDevice *bgpu = henge_virtio_gpu_create(&bcfg);
+    HENGE_CHECK(bgpu != NULL);
+    HENGE_CHECK(henge_virtio_gpu_process_ctrl(
+        bgpu, HENGE_VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, 0U, 10U, 0U, 64U, 64U,
+        HENGE_VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM, NULL, 0U) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(!henge_virtio_gpu_resource_is_blob(bgpu, 10U));
+    HENGE_CHECK(henge_virtio_gpu_create_blob(
+        bgpu, 0U, 11U, HENGE_VIRTIO_GPU_BLOB_MEM_HOST3D,
+        HENGE_VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE, 1ULL, 4096ULL) == HENGE_VIRTIO_GPU_RESP_OK_NODATA);
+    HENGE_CHECK(henge_virtio_gpu_resource_is_blob(bgpu, 11U));
+    HENGE_CHECK(!henge_virtio_gpu_resource_is_blob(bgpu, 999U));
+    henge_virtio_gpu_destroy(bgpu);
 }
 
 int main(void) {
