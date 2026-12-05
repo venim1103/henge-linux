@@ -151,13 +151,16 @@ def patch_kosmickrisp(mesa_root: Path) -> None:
         print(f"[kk-patch] {kk_meson}: skipped kosmicomp executable on iOS")
 
     # 5. src/kosmickrisp/vulkan/meson.build:
-    #    On iOS, link Apple frameworks explicitly without -Wl,-undefined,dynamic_lookup so any
-    #    unresolved macOS-only symbol fails fast at build time instead of crashing dlopen() on device.
+    #    On iOS, explicitly link all Apple frameworks so real Metal/Foundation/CoreGraphics/
+    #    IOSurface/QuartzCore symbols bind two-level cleanly, while retaining -Wl,-undefined,dynamic_lookup
+    #    for Mesa's intentionally unimplemented __attribute__((weak)) Vulkan dispatch entrypoints
+    #    (_kk_*, _wsi_*, _vk_common_*). scripts/build_ios_kosmickrisp.sh then enforces zero non-weak
+    #    dynamically looked-up symbols via `nm -mu`.
     kk_vk_meson = mesa_root / "src/kosmickrisp/vulkan/meson.build"
     if not kk_vk_meson.is_file():
         raise RuntimeError(f"Missing expected file: {kk_vk_meson}")
     kvm = kk_vk_meson.read_text(encoding="utf-8")
-    if "HENGE_IOS_STRICT_LINK" not in kvm:
+    if "HENGE_IOS_FRAMEWORK_LINK" not in kvm:
         old_sh = (
             "libvulkan_kosmickrisp = shared_library(\n"
             "  'vulkan_kosmickrisp',\n"
@@ -168,12 +171,10 @@ def patch_kosmickrisp(mesa_root: Path) -> None:
             ")"
         )
         new_sh = (
-            "# HENGE_IOS_STRICT_LINK: strict two-level framework linkage on iOS (no undefined dynamic_lookup)\n"
-            "kk_link_args = [ld_args_build_id]\n"
+            "# HENGE_IOS_FRAMEWORK_LINK: explicit two-level iOS framework linkage + weak entrypoint lookup\n"
+            "kk_link_args = [ld_args_build_id, '-Wl,-undefined,dynamic_lookup']\n"
             "if host_machine.subsystem() == 'ios'\n"
-            "  kk_link_args += ['-framework', 'Metal', '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'IOSurface', '-framework', 'QuartzCore']\n"
-            "else\n"
-            "  kk_link_args += ['-Wl,-undefined,dynamic_lookup']\n"
+            "  kk_link_args += ['-framework', 'Metal', '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-framework', 'IOSurface', '-framework', 'QuartzCore']\n"
             "endif\n"
             "libvulkan_kosmickrisp = shared_library(\n"
             "  'vulkan_kosmickrisp',\n"
@@ -186,7 +187,7 @@ def patch_kosmickrisp(mesa_root: Path) -> None:
         if old_sh not in kvm:
             raise RuntimeError(f"Expected libvulkan_kosmickrisp shared_library block not found in {kk_vk_meson}")
         kk_vk_meson.write_text(kvm.replace(old_sh, new_sh, 1), encoding="utf-8")
-        print(f"[kk-patch] {kk_vk_meson}: enabled strict iOS framework linkage")
+        print(f"[kk-patch] {kk_vk_meson}: enabled explicit iOS framework linkage")
 
 
 def main() -> int:

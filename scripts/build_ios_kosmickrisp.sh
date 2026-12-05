@@ -288,6 +288,28 @@ if otool -L "$KK_FW_DIR/KosmicKrisp" | grep -Eq "/opt/homebrew|/usr/local"; then
     exit 1
 fi
 
+# Audit all undefined imports via nm -mu: Mesa's unimplemented weak Vulkan dispatch stubs
+# (_kk_*, _wsi_*, _vk_common_*) resolve to NULL as weak external (dynamically looked up),
+# whereas ANY non-weak dynamically looked-up symbol would crash dlopen() on iOS.
+python3 - "$KK_FW_DIR/KosmicKrisp" <<'PY'
+import subprocess, sys
+out = subprocess.check_output(["nm", "-mu", sys.argv[1]], text=True)
+weak_dyn = []
+bad_dyn = []
+for line in out.splitlines():
+    if "(dynamically looked up)" in line:
+        if "weak" in line:
+            weak_dyn.append(line.strip())
+        else:
+            bad_dyn.append(line.strip())
+print(f"[kosmickrisp] Symbol audit: {len(weak_dyn)} weak dynamic_lookup Mesa dispatch stubs, {len(bad_dyn)} non-weak unresolved symbols")
+if bad_dyn:
+    print("[kosmickrisp] ERROR: Non-weak dynamically looked-up symbols would fail dlopen() on iOS:", file=sys.stderr)
+    for b in bad_dyn[:40]:
+        print("  ", b, file=sys.stderr)
+    sys.exit(1)
+PY
+
 KK_BIN_HASH="$(shasum -a 256 "$KK_FW_DIR/KosmicKrisp" | awk '{print $1}')"
 printf '%s:%s\n' "$KK_STAMP_PREFIX" "$KK_BIN_HASH" > "$KK_STAMP_FILE"
 echo "[kosmickrisp] Staged dynamic ios-arm64 KosmicKrisp.framework v${MESA_VER} (sha256=${KK_BIN_HASH:0:12}):"
