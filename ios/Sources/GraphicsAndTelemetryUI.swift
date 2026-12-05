@@ -407,7 +407,7 @@ struct GraphicsDisplayConfigSections: View {
     }
 }
 
-/// Dedicated per-VM Graphics & Display sheet for HengeLinux v0.4.0.
+/// Dedicated per-VM Graphics & Display sheet for HengeLinux v0.4.1.
 struct GraphicsDisplayConfigSheet: View {
     let vmName: String
     let distroTag: String
