@@ -196,8 +196,20 @@ void henge_virgl_drain_active_worker(uint32_t timeout_ms);
 void henge_virgl_notify_active_memory_pressure(void);
 bool henge_virgl_active_worker_is_venus_active(void);
 
+typedef enum {
+    HENGE_VK_ICD_AUTO        = 0, /* Prefer KosmicKrisp on iOS 26+ Apple7+, else MoltenVK */
+    HENGE_VK_ICD_MOLTENVK    = 1, /* Force MoltenVK.framework (Metal 3) */
+    HENGE_VK_ICD_KOSMICKRISP = 2  /* Prefer KosmicKrisp.framework (Metal 4, iOS 26+ Apple7+) */
+} HengeVulkanIcdPref;
+
+typedef enum {
+    HENGE_VK_ICD_ACTIVE_NONE        = 0,
+    HENGE_VK_ICD_ACTIVE_MOLTENVK    = 1,
+    HENGE_VK_ICD_ACTIVE_KOSMICKRISP = 2
+} HengeVulkanActiveIcd;
+
 /*
- * Multi-threaded Venus Vulkan lifecycle submission gate & VRAM budget control:
+ * Multi-threaded Venus Vulkan lifecycle submission gate, VRAM budget control & dual-ICD dispatch:
  *   - On UIApplication.willResignActiveNotification, henge_venus_gate_pause() blocks
  *     all new vkQueueSubmit / vkQueueSubmit2 / vkQueuePresentKHR calls across Venus
  *     ring threads and drains active host VkDevices via vkDeviceWaitIdle().
@@ -210,6 +222,19 @@ void henge_venus_gate_begin_submit(void);
 void henge_venus_gate_end_submit(void);
 void henge_venus_set_vram_cap_bytes(uint64_t vram_cap_bytes);
 uint64_t henge_venus_get_vram_cap_bytes(void);
+void henge_venus_set_host_kosmickrisp_capable(bool capable);
+bool henge_venus_is_host_kosmickrisp_capable(void);
+void henge_venus_set_icd_preference(HengeVulkanIcdPref pref);
+HengeVulkanIcdPref henge_venus_get_icd_preference(void);
+HengeVulkanActiveIcd henge_venus_select_icd(HengeVulkanIcdPref pref,
+                                            bool host_supports_kosmickrisp,
+                                            bool has_kosmickrisp_fw,
+                                            bool has_moltenvk_fw);
+HengeVulkanActiveIcd henge_venus_prepare_active_icd(void);
+HengeVulkanActiveIcd henge_venus_active_icd(void);
+const char *henge_venus_active_icd_name(void);
+bool henge_venus_has_moltenvk_runtime(void);
+bool henge_venus_has_kosmickrisp_runtime(void);
 bool henge_venus_has_vulkan_runtime(void);
 void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void);
 

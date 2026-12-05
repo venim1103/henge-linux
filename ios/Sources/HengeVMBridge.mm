@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later */
 #import "HengeVMBridge.h"
+#import <Metal/Metal.h>
 #import <UIKit/UIKit.h>
 
 #include "henge_platform.h"
@@ -50,6 +51,7 @@ static NSString *const HengeVMErrorDomain = @"io.hengelinux.vm";
     std::string _shareSockStr;
     std::string _snapshotPathStr;
     std::string _bootLogPathStr;
+    std::string _mesaCacheDirStr;
 }
 - (void)handleEngineExitReason:(int)reason;
 @end
@@ -98,6 +100,16 @@ static void henge_on_vm_exit(int reason) {
         _bootLogPathStr = logURL.path.fileSystemRepresentation;
         hengelinux_start_console_capture(_bootLogPathStr.c_str());
 
+        /* Detect Metal 4 / iOS 26+ Apple7+ eligibility for KosmicKrisp before any Vulkan ICD probe. */
+        bool supportsKosmicKrisp = false;
+        if (@available(iOS 26.0, *)) {
+            id<MTLDevice> mtlDev = MTLCreateSystemDefaultDevice();
+            if (mtlDev != nil && [mtlDev supportsFamily:MTLGPUFamilyApple7]) {
+                supportsKosmicKrisp = true;
+            }
+        }
+        henge_venus_set_host_kosmickrisp_capable(supportsKosmicKrisp);
+
         /* Initialize writable 128 MiB LRU shader cache (Library/Caches/HengeShaders/). */
         NSURL *cachesURL = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory
                                                                 inDomains:NSUserDomainMask].firstObject;
@@ -109,6 +121,18 @@ static void henge_on_vm_exit(int reason) {
             henge_shader_cache_init(shaderDir.path.fileSystemRepresentation,
                                     nsTag.UTF8String,
                                     HENGE_SHADER_CACHE_MAX_BYTES);
+
+            /* Dedicated Mesa/KosmicKrisp persistent disk cache subdirectory (ignored by flat ANGLE LRU). */
+            NSURL *mesaDir = [shaderDir URLByAppendingPathComponent:@"kosmickrisp" isDirectory:YES];
+            [NSFileManager.defaultManager createDirectoryAtURL:mesaDir
+                                   withIntermediateDirectories:YES
+                                                    attributes:nil
+                                                         error:nil];
+            _mesaCacheDirStr = mesaDir.path.fileSystemRepresentation;
+            if (!_mesaCacheDirStr.empty()) {
+                setenv("MESA_SHADER_CACHE_DIR", _mesaCacheDirStr.c_str(), 1);
+                setenv("MESA_SHADER_CACHE_MAX_SIZE", "128M", 1);
+            }
         }
 
         [self syncThermalStateFromProcessInfo];
@@ -182,6 +206,19 @@ static void henge_on_vm_exit(int reason) {
            (_gpuConfig.mode == HENGE_GPU_BACKEND_VENUS_VK ||
             _gpuConfig.mode == HENGE_GPU_BACKEND_HYBRID_3D) &&
            henge_virgl_active_worker_is_venus_active();
+}
+
+- (NSString *)activeVulkanIcdName {
+    const char *name = henge_venus_active_icd_name();
+    return (name != NULL && name[0] != '\0') ? [NSString stringWithUTF8String:name] : @"None";
+}
+
+- (BOOL)isHostKosmicKrispCapable {
+    return henge_venus_is_host_kosmickrisp_capable() ? YES : NO;
+}
+
+- (BOOL)isKosmicKrispStaged {
+    return henge_venus_has_kosmickrisp_runtime() ? YES : NO;
 }
 
 - (BOOL)hasSavedBackgroundSnapshot {
@@ -436,14 +473,42 @@ static void henge_on_vm_exit(int reason) {
     _dualScanoutEnabled = enabled;
 }
 
+- (void)setConfiguredVulkanIcdPref:(int)icdPref {
+    henge_venus_set_icd_preference((HengeVulkanIcdPref)icdPref);
+    if (!_running) {
+        (void)henge_venus_prepare_active_icd();
+    }
+}
+
 - (BOOL)clearShaderCache {
-    return henge_shader_cache_clear() == 0;
+    BOOL ok = (henge_shader_cache_clear() == 0);
+    if (!_mesaCacheDirStr.empty()) {
+        NSString *mesaPath = [NSString stringWithUTF8String:_mesaCacheDirStr.c_str()];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if ([fm fileExistsAtPath:mesaPath]) {
+            [fm removeItemAtPath:mesaPath error:nil];
+        }
+        [fm createDirectoryAtPath:mesaPath withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    return ok;
 }
 
 - (uint64_t)shaderCacheSizeBytes {
     HengeShaderCacheStats st;
     henge_shader_cache_get_stats(&st);
-    return st.total_bytes;
+    uint64_t total = st.total_bytes;
+    if (!_mesaCacheDirStr.empty()) {
+        NSString *mesaPath = [NSString stringWithUTF8String:_mesaCacheDirStr.c_str()];
+        NSDirectoryEnumerator<NSString *> *en = [NSFileManager.defaultManager enumeratorAtPath:mesaPath];
+        NSString *rel = nil;
+        while ((rel = [en nextObject]) != nil) {
+            NSDictionary *attrs = [en fileAttributes];
+            if ([attrs.fileType isEqualToString:NSFileTypeRegular]) {
+                total += attrs.fileSize;
+            }
+        }
+    }
+    return total;
 }
 
 - (void)notifyMemoryWarning {
@@ -949,11 +1014,11 @@ static void henge_on_vm_exit(int reason) {
         gpuLabel = @"VirtIO-GPU 2D KMS";
     } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_HYBRID_3D) {
         gpuLabel = henge_venus_has_vulkan_runtime()
-            ? @"Hybrid VirGL + Venus VK"
+            ? [NSString stringWithFormat:@"Hybrid VirGL + Venus (%@)", self.activeVulkanIcdName]
             : @"VirGL 3D (Venus staged)";
     } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_VENUS_VK) {
         gpuLabel = henge_venus_has_vulkan_runtime()
-            ? @"Venus Vulkan (MoltenVK)"
+            ? [NSString stringWithFormat:@"Venus Vulkan (%@)", self.activeVulkanIcdName]
             : @"VirtIO-GPU 1.2 (Venus staged)";
     } else if (_gpuConfig.mode == HENGE_GPU_BACKEND_VIRGL_3D) {
         gpuLabel = henge_virtio_gpu_has_virglrenderer()

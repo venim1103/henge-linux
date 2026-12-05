@@ -212,6 +212,7 @@ struct GraphicsDisplayConfigSections: View {
     let vmName: String
     let distroTag: String
     @Binding var gpuBackend: GpuDisplayBackend
+    @Binding var vulkanIcdPref: Int
     @Binding var vramCapMiB: Int
     @Binding var refreshRateHz: Int
     @Binding var dualScanoutEnabled: Bool
@@ -280,6 +281,16 @@ struct GraphicsDisplayConfigSections: View {
             }
 
             Section("GPU Budget & Refresh Rate") {
+                if gpuBackend == .hybrid3D || gpuBackend == .venusVulkan {
+                    Picker("Vulkan Driver (Venus)", selection: $vulkanIcdPref) {
+                        ForEach(VulkanIcdPreference.allCases) { opt in
+                            Text(opt.label).tag(opt.rawValue)
+                        }
+                    }
+                    Text(vulkanIcdStatusCaption)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 Picker("VRAM Ceiling", selection: $vramCapMiB) {
                     ForEach(vramOptions, id: \.mib) { opt in
                         Text(opt.label).tag(opt.mib)
@@ -368,13 +379,25 @@ struct GraphicsDisplayConfigSections: View {
                 : "VirGL 3D staged · Falls back seamlessly to Enhanced 2D KMS"
         case .hybrid3D:
             return henge_venus_has_vulkan_runtime()
-                ? "Recommended · VirGL ES 3.0 Desktop + Venus Vulkan 1.4 (MoltenVK)"
+                ? "Recommended · VirGL ES 3.0 Desktop + Venus Vulkan 1.4 (\(HengeVMBridge.shared.activeVulkanIcdName))"
                 : "Dual-context VirGL + Venus 1.2 staged · Bundle MoltenVK.framework"
         case .venusVulkan:
             return henge_venus_has_vulkan_runtime()
-                ? "Dedicated Venus Vulkan 1.4 & Compute (MoltenVK) · Skips ANGLE"
+                ? "Dedicated Venus Vulkan 1.4 & Compute (\(HengeVMBridge.shared.activeVulkanIcdName)) · Skips ANGLE"
                 : "Venus Vulkan staged · Skips ANGLE on memory-tight VMs"
         }
+    }
+
+    private var vulkanIcdStatusCaption: String {
+        let bridge = HengeVMBridge.shared
+        let active = bridge.activeVulkanIcdName
+        if !bridge.isHostKosmicKrispCapable {
+            return "Active ICD: \(active) · KosmicKrisp requires iOS 26+ (Apple7+ Metal 4)"
+        }
+        if !bridge.isKosmicKrispStaged {
+            return "Active ICD: \(active) · iOS 26+ Metal 4 ready (KosmicKrisp.framework not bundled in this build)"
+        }
+        return "Active ICD: \(active) · MoltenVK (Metal 3) & KosmicKrisp (Metal 4) both available"
     }
 
     private func formattedBytes(_ bytes: UInt64) -> String {
@@ -389,6 +412,7 @@ struct GraphicsDisplayConfigSheet: View {
     let vmName: String
     let distroTag: String
     @Binding var gpuBackend: GpuDisplayBackend
+    @Binding var vulkanIcdPref: Int
     @Binding var vramCapMiB: Int
     @Binding var refreshRateHz: Int
     @Binding var dualScanoutEnabled: Bool
@@ -403,6 +427,7 @@ struct GraphicsDisplayConfigSheet: View {
                     vmName: vmName,
                     distroTag: distroTag,
                     gpuBackend: $gpuBackend,
+                    vulkanIcdPref: $vulkanIcdPref,
                     vramCapMiB: $vramCapMiB,
                     refreshRateHz: $refreshRateHz,
                     dualScanoutEnabled: $dualScanoutEnabled,
@@ -488,11 +513,14 @@ struct LivePerformanceHUDPill: View {
             return "2D KMS"
         case 3:
             if HengeVMBridge.shared.isVenusVulkanActive {
-                return "Hybrid VK"
+                return (HengeVMBridge.shared.activeVulkanIcdName == "KosmicKrisp") ? "Hybrid KK" : "Hybrid VK"
             }
             return HengeVMBridge.shared.isVirgl3DActive ? "VirGL 3D" : "2D KMS"
         case 4:
-            return HengeVMBridge.shared.isVenusVulkanActive ? "Venus VK" : "2D KMS"
+            if HengeVMBridge.shared.isVenusVulkanActive {
+                return (HengeVMBridge.shared.activeVulkanIcdName == "KosmicKrisp") ? "Venus KK" : "Venus VK"
+            }
+            return "2D KMS"
         default:
             return "2D GOP"
         }

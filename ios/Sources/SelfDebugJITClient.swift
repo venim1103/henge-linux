@@ -39,6 +39,22 @@ enum GpuDisplayBackend: String, CaseIterable, Identifiable {
     }
 }
 
+enum VulkanIcdPreference: Int, CaseIterable, Identifiable {
+    case auto = 0
+    case moltenVK = 1
+    case kosmicKrisp = 2
+
+    var id: Int { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto (Recommended)"
+        case .moltenVK: return "MoltenVK (Metal 3)"
+        case .kosmicKrisp: return "KosmicKrisp (Metal 4 · iOS 26+)"
+        }
+    }
+}
+
 enum JitStrategyOverride: Int, CaseIterable, Identifiable {
     case auto = 0
     case classic = 1

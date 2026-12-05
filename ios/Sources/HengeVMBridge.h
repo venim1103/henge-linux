@@ -21,6 +21,9 @@ NS_SWIFT_UI_ACTOR
 @property (nonatomic, readonly) BOOL isRunning;
 @property (nonatomic, readonly) BOOL isVirgl3DActive;
 @property (nonatomic, readonly) BOOL isVenusVulkanActive;
+@property (nonatomic, readonly, copy) NSString *activeVulkanIcdName;
+@property (nonatomic, readonly) BOOL isHostKosmicKrispCapable;
+@property (nonatomic, readonly) BOOL isKosmicKrispStaged;
 @property (nonatomic, readonly) BOOL hasSavedBackgroundSnapshot;
 @property (nonatomic, readonly) uint32_t activeRamMiB;
 @property (nonatomic, readonly) int activeCpuCount;
@@ -59,6 +62,8 @@ NS_SWIFT_UI_ACTOR
 - (void)setConfiguredVramCapMiB:(uint32_t)vramMiB;
 /// Configure whether the next VM launch exposes a second VirtIO-GPU scanout (extended display).
 - (void)setDualScanoutEnabled:(BOOL)enabled;
+/// Set preferred host Vulkan ICD for Venus (0 = Auto, 1 = MoltenVK, 2 = KosmicKrisp iOS 26+ Apple7+).
+- (void)setConfiguredVulkanIcdPref:(int)icdPref;
 /// Clear the bounded 128 MiB LRU shader cache under Library/Caches/HengeShaders/.
 - (BOOL)clearShaderCache;
 - (uint64_t)shaderCacheSizeBytes;

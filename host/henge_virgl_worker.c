@@ -2133,17 +2133,24 @@ static void *virgl_worker_thread_main(void *arg) {
         int flags = w->enable_virgl ? VIRGL_RENDERER_USE_GLES : 0;
         bool try_venus = false;
 #if HENGE_WORKER_HAS_VENUS
-        if (w->enable_venus && henge_venus_has_vulkan_runtime()) {
-            try_venus = true;
-            flags |= VIRGL_RENDERER_VENUS;
+        if (w->enable_venus) {
+            HengeVulkanActiveIcd selected_icd = henge_venus_prepare_active_icd();
+            if (selected_icd != HENGE_VK_ICD_ACTIVE_NONE) {
+                try_venus = true;
+                flags |= VIRGL_RENDERER_VENUS;
 #if defined(VIRGL_RENDERER_NO_VIRGL)
-            if (!w->enable_virgl) {
-                flags |= VIRGL_RENDERER_NO_VIRGL;
-            }
+                if (!w->enable_virgl) {
+                    flags |= VIRGL_RENDERER_NO_VIRGL;
+                }
 #endif
-        } else if (w->enable_venus) {
-            fprintf(stderr, "virgl-worker: MoltenVK.framework not loaded; Venus inactive (falling back to %s)\n",
-                    w->enable_virgl ? "VirGL 3D" : "2D KMS");
+                fprintf(stderr, "virgl-worker: Vulkan ICD selected: %s (pref=%d, ios26_apple7=%d)\n",
+                        henge_venus_active_icd_name(),
+                        (int)henge_venus_get_icd_preference(),
+                        henge_venus_is_host_kosmickrisp_capable() ? 1 : 0);
+            } else {
+                fprintf(stderr, "virgl-worker: no Vulkan ICD framework loaded; Venus inactive (falling back to %s)\n",
+                        w->enable_virgl ? "VirGL 3D" : "2D KMS");
+            }
         }
 #endif
         if (w->enable_virgl || try_venus) {
@@ -3081,6 +3088,67 @@ uint64_t henge_venus_get_vram_cap_bytes(void) {
     return atomic_load_explicit(&g_venus_vram_cap_bytes, memory_order_acquire);
 }
 
+static _Atomic int g_venus_host_kk_capable = 0;
+static _Atomic int g_venus_icd_pref = (int)HENGE_VK_ICD_AUTO;
+static _Atomic int g_venus_active_icd = (int)HENGE_VK_ICD_ACTIVE_NONE;
+
+void henge_venus_set_host_kosmickrisp_capable(bool capable) {
+    atomic_store_explicit(&g_venus_host_kk_capable, capable ? 1 : 0, memory_order_release);
+}
+
+bool henge_venus_is_host_kosmickrisp_capable(void) {
+    return atomic_load_explicit(&g_venus_host_kk_capable, memory_order_acquire) != 0;
+}
+
+void henge_venus_set_icd_preference(HengeVulkanIcdPref pref) {
+    int p = (int)pref;
+    if (p < (int)HENGE_VK_ICD_AUTO || p > (int)HENGE_VK_ICD_KOSMICKRISP) {
+        p = (int)HENGE_VK_ICD_AUTO;
+    }
+    atomic_store_explicit(&g_venus_icd_pref, p, memory_order_release);
+}
+
+HengeVulkanIcdPref henge_venus_get_icd_preference(void) {
+    int p = atomic_load_explicit(&g_venus_icd_pref, memory_order_acquire);
+    if (p < (int)HENGE_VK_ICD_AUTO || p > (int)HENGE_VK_ICD_KOSMICKRISP) {
+        return HENGE_VK_ICD_AUTO;
+    }
+    return (HengeVulkanIcdPref)p;
+}
+
+HengeVulkanActiveIcd henge_venus_select_icd(HengeVulkanIcdPref pref,
+                                            bool host_supports_kosmickrisp,
+                                            bool has_kosmickrisp_fw,
+                                            bool has_moltenvk_fw) {
+    switch (pref) {
+        case HENGE_VK_ICD_MOLTENVK:
+            return has_moltenvk_fw ? HENGE_VK_ICD_ACTIVE_MOLTENVK : HENGE_VK_ICD_ACTIVE_NONE;
+        case HENGE_VK_ICD_KOSMICKRISP:
+            if (host_supports_kosmickrisp && has_kosmickrisp_fw) {
+                return HENGE_VK_ICD_ACTIVE_KOSMICKRISP;
+            }
+            return has_moltenvk_fw ? HENGE_VK_ICD_ACTIVE_MOLTENVK : HENGE_VK_ICD_ACTIVE_NONE;
+        case HENGE_VK_ICD_AUTO:
+        default:
+            if (host_supports_kosmickrisp && has_kosmickrisp_fw) {
+                return HENGE_VK_ICD_ACTIVE_KOSMICKRISP;
+            }
+            return has_moltenvk_fw ? HENGE_VK_ICD_ACTIVE_MOLTENVK : HENGE_VK_ICD_ACTIVE_NONE;
+    }
+}
+
+HengeVulkanActiveIcd henge_venus_active_icd(void) {
+    return (HengeVulkanActiveIcd)atomic_load_explicit(&g_venus_active_icd, memory_order_acquire);
+}
+
+const char *henge_venus_active_icd_name(void) {
+    switch (henge_venus_active_icd()) {
+        case HENGE_VK_ICD_ACTIVE_KOSMICKRISP: return "KosmicKrisp";
+        case HENGE_VK_ICD_ACTIVE_MOLTENVK:    return "MoltenVK";
+        default:                              return "None";
+    }
+}
+
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 /* Match VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkFence): pointer on 64-bit, uint64_t on 32-bit. */
 #if defined(__LP64__) || defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
@@ -3112,8 +3180,15 @@ typedef struct {
     uint64_t heapUsage[HENGE_VK_MAX_MEMORY_HEAPS];
 } HengeVkMemoryBudgetPropsExt;
 
-static pthread_once_t                        g_mvk_once = PTHREAD_ONCE_INIT;
-static void                                 *g_mvk_handle = NULL;
+static pthread_mutex_t                       g_vk_loader_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool                                  g_vk_mvk_probed = false;
+static void                                 *g_vk_mvk_handle = NULL;
+static HengeVkGetInstanceProcAddrFn          g_vk_mvk_gipa = NULL;
+static bool                                  g_vk_kk_probed = false;
+static void                                 *g_vk_kk_handle = NULL;
+static HengeVkGetInstanceProcAddrFn          g_vk_kk_gipa = NULL;
+static HengeVulkanActiveIcd                  g_vk_bound_icd = HENGE_VK_ICD_ACTIVE_NONE;
+
 static _Atomic(HengeVkGetInstanceProcAddrFn) g_mvk_gipa = NULL;
 static _Atomic(HengeVkGetDeviceProcAddrFn)   g_mvk_gdpa = NULL;
 static _Atomic(HengeVkCreateDeviceFn)        g_mvk_create_dev = NULL;
@@ -3126,7 +3201,11 @@ static _Atomic(HengeVkQueuePresentKhrFn)     g_mvk_queue_present = NULL;
 static _Atomic(HengeVkGetPhysDevMemProps2Fn) g_mvk_get_mem_props2 = NULL;
 static _Atomic(HengeVkGetPhysDevMemProps2Fn) g_mvk_get_mem_props2_khr = NULL;
 
-static void henge_mvk_load_once(void) {
+static void henge_vk_probe_moltenvk_locked(void) {
+    if (g_vk_mvk_probed) {
+        return;
+    }
+    g_vk_mvk_probed = true;
     /* Prevent cross-submission Metal command buffer coalescing on compute queues (~2 s iOS watchdog). */
     setenv("MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS", "0", 0);
     setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);
@@ -3136,47 +3215,136 @@ static void henge_mvk_load_once(void) {
         NULL
     };
     for (int i = 0; candidates[i] != NULL; i++) {
-        g_mvk_handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
-        if (g_mvk_handle != NULL) {
+        g_vk_mvk_handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_vk_mvk_handle != NULL) {
             break;
         }
     }
-    if (g_mvk_handle != NULL) {
+    if (g_vk_mvk_handle != NULL) {
+        HengeVkGetInstanceProcAddrFn gipa =
+            (HengeVkGetInstanceProcAddrFn)dlsym(g_vk_mvk_handle, "vkGetInstanceProcAddr");
+        if (gipa == NULL) {
+            gipa = (HengeVkGetInstanceProcAddrFn)dlsym(g_vk_mvk_handle, "vk_icdGetInstanceProcAddr");
+        }
+        g_vk_mvk_gipa = gipa;
+    }
+}
+
+static void henge_vk_probe_kosmickrisp_locked(void) {
+    if (g_vk_kk_probed) {
+        return;
+    }
+    /* Never dlopen KosmicKrisp.framework (Metal 4) on iOS 18-25 or pre-Apple7 GPUs. */
+    if (!henge_venus_is_host_kosmickrisp_capable()) {
+        return;
+    }
+    g_vk_kk_probed = true;
+    const char *candidates[] = {
+        "@rpath/KosmicKrisp.framework/KosmicKrisp",
+        "Frameworks/KosmicKrisp.framework/KosmicKrisp",
+        NULL
+    };
+    for (int i = 0; candidates[i] != NULL; i++) {
+        g_vk_kk_handle = dlopen(candidates[i], RTLD_NOW | RTLD_LOCAL);
+        if (g_vk_kk_handle != NULL) {
+            break;
+        }
+    }
+    if (g_vk_kk_handle != NULL) {
+        /* Mesa KosmicKrisp compiles with hidden visibility and exports vk_icdGetInstanceProcAddr. */
+        HengeVkGetInstanceProcAddrFn gipa =
+            (HengeVkGetInstanceProcAddrFn)dlsym(g_vk_kk_handle, "vk_icdGetInstanceProcAddr");
+        if (gipa == NULL) {
+            gipa = (HengeVkGetInstanceProcAddrFn)dlsym(g_vk_kk_handle, "vkGetInstanceProcAddr");
+        }
+        g_vk_kk_gipa = gipa;
+    }
+}
+
+static void henge_vk_bind_icd_locked(HengeVulkanActiveIcd chosen) {
+    if (chosen == g_vk_bound_icd && chosen != HENGE_VK_ICD_ACTIVE_NONE) {
+        return;
+    }
+    atomic_store_explicit(&g_mvk_gipa, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_gdpa, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_create_dev, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_destroy_dev, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_dev_wait_idle, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_queue_submit, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_queue_submit2, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_queue_submit2_khr, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_queue_present, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_get_mem_props2, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_get_mem_props2_khr, NULL, memory_order_release);
+
+    if (chosen == HENGE_VK_ICD_ACTIVE_MOLTENVK && g_vk_mvk_handle != NULL && g_vk_mvk_gipa != NULL) {
         /* Resolve exported Vulkan entry points directly via dlsym so wrapped commands remain
          * available even when vkGetInstanceProcAddr(NULL, name) returns NULL per Vulkan spec. */
-        atomic_store_explicit(&g_mvk_gipa,
-                              (HengeVkGetInstanceProcAddrFn)dlsym(g_mvk_handle, "vkGetInstanceProcAddr"),
-                              memory_order_release);
+        atomic_store_explicit(&g_mvk_gipa, g_vk_mvk_gipa, memory_order_release);
         atomic_store_explicit(&g_mvk_gdpa,
-                              (HengeVkGetDeviceProcAddrFn)dlsym(g_mvk_handle, "vkGetDeviceProcAddr"),
+                              (HengeVkGetDeviceProcAddrFn)dlsym(g_vk_mvk_handle, "vkGetDeviceProcAddr"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_create_dev,
-                              (HengeVkCreateDeviceFn)dlsym(g_mvk_handle, "vkCreateDevice"),
+                              (HengeVkCreateDeviceFn)dlsym(g_vk_mvk_handle, "vkCreateDevice"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_destroy_dev,
-                              (HengeVkDestroyDeviceFn)dlsym(g_mvk_handle, "vkDestroyDevice"),
+                              (HengeVkDestroyDeviceFn)dlsym(g_vk_mvk_handle, "vkDestroyDevice"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_dev_wait_idle,
-                              (HengeVkDeviceWaitIdleFn)dlsym(g_mvk_handle, "vkDeviceWaitIdle"),
+                              (HengeVkDeviceWaitIdleFn)dlsym(g_vk_mvk_handle, "vkDeviceWaitIdle"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_queue_submit,
-                              (HengeVkQueueSubmitFn)dlsym(g_mvk_handle, "vkQueueSubmit"),
+                              (HengeVkQueueSubmitFn)dlsym(g_vk_mvk_handle, "vkQueueSubmit"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_queue_submit2,
-                              (HengeVkQueueSubmit2Fn)dlsym(g_mvk_handle, "vkQueueSubmit2"),
+                              (HengeVkQueueSubmit2Fn)dlsym(g_vk_mvk_handle, "vkQueueSubmit2"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_queue_submit2_khr,
-                              (HengeVkQueueSubmit2Fn)dlsym(g_mvk_handle, "vkQueueSubmit2KHR"),
+                              (HengeVkQueueSubmit2Fn)dlsym(g_vk_mvk_handle, "vkQueueSubmit2KHR"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_queue_present,
-                              (HengeVkQueuePresentKhrFn)dlsym(g_mvk_handle, "vkQueuePresentKHR"),
+                              (HengeVkQueuePresentKhrFn)dlsym(g_vk_mvk_handle, "vkQueuePresentKHR"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_get_mem_props2,
-                              (HengeVkGetPhysDevMemProps2Fn)dlsym(g_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2"),
+                              (HengeVkGetPhysDevMemProps2Fn)dlsym(g_vk_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_get_mem_props2_khr,
-                              (HengeVkGetPhysDevMemProps2Fn)dlsym(g_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2KHR"),
+                              (HengeVkGetPhysDevMemProps2Fn)dlsym(g_vk_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2KHR"),
                               memory_order_release);
+        g_vk_bound_icd = HENGE_VK_ICD_ACTIVE_MOLTENVK;
+    } else if (chosen == HENGE_VK_ICD_ACTIVE_KOSMICKRISP && g_vk_kk_handle != NULL && g_vk_kk_gipa != NULL) {
+        /* KosmicKrisp resolves instance/device commands dynamically via vk_icdGetInstanceProcAddr
+         * and vkGetDeviceProcAddr as contexts are created. */
+        atomic_store_explicit(&g_mvk_gipa, g_vk_kk_gipa, memory_order_release);
+        g_vk_bound_icd = HENGE_VK_ICD_ACTIVE_KOSMICKRISP;
+    } else {
+        g_vk_bound_icd = HENGE_VK_ICD_ACTIVE_NONE;
+    }
+    atomic_store_explicit(&g_venus_active_icd, (int)g_vk_bound_icd, memory_order_release);
+}
+
+HengeVulkanActiveIcd henge_venus_prepare_active_icd(void) {
+    pthread_mutex_lock(&g_vk_loader_mu);
+    bool host_kk = henge_venus_is_host_kosmickrisp_capable();
+    HengeVulkanIcdPref pref = henge_venus_get_icd_preference();
+    henge_vk_probe_moltenvk_locked();
+    if (host_kk) {
+        henge_vk_probe_kosmickrisp_locked();
+    }
+    HengeVulkanActiveIcd chosen = henge_venus_select_icd(
+        pref,
+        host_kk,
+        g_vk_kk_gipa != NULL,
+        g_vk_mvk_gipa != NULL);
+    henge_vk_bind_icd_locked(chosen);
+    HengeVulkanActiveIcd result = g_vk_bound_icd;
+    pthread_mutex_unlock(&g_vk_loader_mu);
+    return result;
+}
+
+static void henge_vk_ensure_bound(void) {
+    if (atomic_load_explicit(&g_mvk_gipa, memory_order_acquire) == NULL) {
+        (void)henge_venus_prepare_active_icd();
     }
 }
 
@@ -3186,6 +3354,12 @@ static int32_t henge_wrap_vkCreateDevice(void *physDev, const void *pCreateInfo,
     int32_t res = create_dev(physDev, pCreateInfo, pAlloc, pDevice);
     if (res == 0 && pDevice != NULL && *pDevice != NULL) {
         HengeVkGetDeviceProcAddrFn gdpa = atomic_load_explicit(&g_mvk_gdpa, memory_order_acquire);
+        if (gdpa != NULL) {
+            HengeVkDestroyDeviceFn dd = (HengeVkDestroyDeviceFn)gdpa(*pDevice, "vkDestroyDevice");
+            if (dd != NULL) {
+                atomic_store_explicit(&g_mvk_destroy_dev, dd, memory_order_release);
+            }
+        }
         HengeVkDeviceWaitIdleFn wi = (gdpa != NULL)
             ? (HengeVkDeviceWaitIdleFn)gdpa(*pDevice, "vkDeviceWaitIdle")
             : NULL;
@@ -3347,7 +3521,7 @@ static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2KHR(void *physDev, vo
 }
 
 static HengeVkVoidFn henge_venus_get_device_proc_addr(void *device, const char *pName) {
-    pthread_once(&g_mvk_once, henge_mvk_load_once);
+    henge_vk_ensure_bound();
     if (pName == NULL) {
         return NULL;
     }
@@ -3414,7 +3588,7 @@ static HengeVkVoidFn henge_venus_get_device_proc_addr(void *device, const char *
 
 __attribute__((visibility("default")))
 void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void) {
-    pthread_once(&g_mvk_once, henge_mvk_load_once);
+    henge_vk_ensure_bound();
     if (pName == NULL) {
         return NULL;
     }
@@ -3500,11 +3674,39 @@ void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(vo
     return real_fn;
 }
 
+bool henge_venus_has_moltenvk_runtime(void) {
+    pthread_mutex_lock(&g_vk_loader_mu);
+    henge_vk_probe_moltenvk_locked();
+    bool ok = (g_vk_mvk_gipa != NULL);
+    pthread_mutex_unlock(&g_vk_loader_mu);
+    return ok;
+}
+
+bool henge_venus_has_kosmickrisp_runtime(void) {
+    pthread_mutex_lock(&g_vk_loader_mu);
+    henge_vk_probe_kosmickrisp_locked();
+    bool ok = (g_vk_kk_gipa != NULL);
+    pthread_mutex_unlock(&g_vk_loader_mu);
+    return ok;
+}
+
 bool henge_venus_has_vulkan_runtime(void) {
-    pthread_once(&g_mvk_once, henge_mvk_load_once);
-    return g_mvk_handle != NULL && atomic_load_explicit(&g_mvk_gipa, memory_order_acquire) != NULL;
+    return henge_venus_prepare_active_icd() != HENGE_VK_ICD_ACTIVE_NONE;
 }
 #else
+HengeVulkanActiveIcd henge_venus_prepare_active_icd(void) {
+    atomic_store_explicit(&g_venus_active_icd, (int)HENGE_VK_ICD_ACTIVE_NONE, memory_order_release);
+    return HENGE_VK_ICD_ACTIVE_NONE;
+}
+
+bool henge_venus_has_moltenvk_runtime(void) {
+    return false;
+}
+
+bool henge_venus_has_kosmickrisp_runtime(void) {
+    return false;
+}
+
 void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void) {
     (void)instance;
     (void)pName;

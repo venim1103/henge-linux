@@ -17,6 +17,7 @@ struct VMConfig: Codable, Identifiable, Equatable, Hashable {
     var vramCapMiB: Int? = nil
     var refreshRateHz: Int? = nil
     var dualScanoutEnabled: Bool? = nil
+    var vulkanIcdPref: Int? = nil
 
     static let distroOptions: [(tag: String, label: String)] = [
         ("arch", "Arch Linux"),

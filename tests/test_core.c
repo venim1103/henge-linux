@@ -2003,6 +2003,41 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(!henge_venus_gate_is_paused());
 }
 
+static void test_phase8_milestone83_dual_icd_selector(void) {
+    /* 1. Auto mode prefers KosmicKrisp only when host is iOS 26+ Apple7+ AND framework is present. */
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_AUTO, true, true, true) == HENGE_VK_ICD_ACTIVE_KOSMICKRISP);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_AUTO, true, true, false) == HENGE_VK_ICD_ACTIVE_KOSMICKRISP);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_AUTO, true, false, true) == HENGE_VK_ICD_ACTIVE_MOLTENVK);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_AUTO, false, true, true) == HENGE_VK_ICD_ACTIVE_MOLTENVK);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_AUTO, false, true, false) == HENGE_VK_ICD_ACTIVE_NONE);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_AUTO, true, false, false) == HENGE_VK_ICD_ACTIVE_NONE);
+
+    /* 2. Explicit MoltenVK forces MoltenVK even when KosmicKrisp is available. */
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_MOLTENVK, true, true, true) == HENGE_VK_ICD_ACTIVE_MOLTENVK);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_MOLTENVK, true, true, false) == HENGE_VK_ICD_ACTIVE_NONE);
+
+    /* 3. Explicit KosmicKrisp selects KosmicKrisp when eligible+present, else falls back cleanly to MoltenVK. */
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_KOSMICKRISP, true, true, true) == HENGE_VK_ICD_ACTIVE_KOSMICKRISP);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_KOSMICKRISP, false, true, true) == HENGE_VK_ICD_ACTIVE_MOLTENVK);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_KOSMICKRISP, true, false, true) == HENGE_VK_ICD_ACTIVE_MOLTENVK);
+    HENGE_CHECK(henge_venus_select_icd(HENGE_VK_ICD_KOSMICKRISP, false, false, false) == HENGE_VK_ICD_ACTIVE_NONE);
+
+    /* 4. Preference & capability setters clamp invalid values and update atomically. */
+    henge_venus_set_host_kosmickrisp_capable(true);
+    HENGE_CHECK(henge_venus_is_host_kosmickrisp_capable());
+    henge_venus_set_host_kosmickrisp_capable(false);
+    HENGE_CHECK(!henge_venus_is_host_kosmickrisp_capable());
+
+    henge_venus_set_icd_preference(HENGE_VK_ICD_KOSMICKRISP);
+    HENGE_CHECK(henge_venus_get_icd_preference() == HENGE_VK_ICD_KOSMICKRISP);
+    henge_venus_set_icd_preference((HengeVulkanIcdPref)99);
+    HENGE_CHECK(henge_venus_get_icd_preference() == HENGE_VK_ICD_AUTO);
+
+    /* Non-iOS host returns None cleanly. */
+    HENGE_CHECK(henge_venus_prepare_active_icd() == HENGE_VK_ICD_ACTIVE_NONE);
+    HENGE_CHECK(strcmp(henge_venus_active_icd_name(), "None") == 0);
+}
+
 int main(void) {
     test_unix_socket_path_bounds();
     test_mmu_granule_decoding();
@@ -2015,6 +2050,7 @@ int main(void) {
     test_phase030c_swapchain_jetsam_cache_telemetry();
     test_phase8_milestone81_blobs_hostmem_fences();
     test_phase8_milestone82_venus_gate_and_budget();
+    test_phase8_milestone83_dual_icd_selector();
     test_console_log_capture();
     test_qcow2_and_storage_tools();
     test_cidata_fat16_generator();

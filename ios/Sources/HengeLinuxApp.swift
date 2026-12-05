@@ -470,6 +470,7 @@ struct HengeLinuxApp: App {
                 jitClient.gpuBackend = GpuDisplayBackend.from(modeCode: vm.gpuBackend)
                 externalDisplay.dualScanoutEnabled = vm.dualScanoutEnabled ?? false
                 HengeVMBridge.shared.setDualScanoutEnabled(vm.dualScanoutEnabled ?? false)
+                HengeVMBridge.shared.setConfiguredVulkanIcdPref(Int32(vm.vulkanIcdPref ?? 0))
                 HengeVMBridge.shared.setConfiguredVramCapMiB(UInt32(max(0, vm.vramCapMiB ?? 0)))
                 HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, vm.refreshRateHz ?? 60)))
                 if ramInputText.isEmpty {
@@ -482,6 +483,7 @@ struct HengeLinuxApp: App {
                 jitClient.gpuBackend = GpuDisplayBackend.from(modeCode: vm.gpuBackend)
                 externalDisplay.dualScanoutEnabled = vm.dualScanoutEnabled ?? false
                 HengeVMBridge.shared.setDualScanoutEnabled(vm.dualScanoutEnabled ?? false)
+                HengeVMBridge.shared.setConfiguredVulkanIcdPref(Int32(vm.vulkanIcdPref ?? 0))
                 HengeVMBridge.shared.setConfiguredVramCapMiB(UInt32(max(0, vm.vramCapMiB ?? 0)))
                 HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, vm.refreshRateHz ?? 60)))
                 ramInputText = "\(effectiveRamMiB)"
@@ -641,6 +643,7 @@ struct HengeLinuxApp: App {
             let gpuMode: Int32 = jitClient.gpuBackend.modeCode
             externalDisplay.dualScanoutEnabled = activeVM.dualScanoutEnabled ?? false
             HengeVMBridge.shared.setDualScanoutEnabled(activeVM.dualScanoutEnabled ?? false)
+            HengeVMBridge.shared.setConfiguredVulkanIcdPref(Int32(activeVM.vulkanIcdPref ?? 0))
             HengeVMBridge.shared.setConfiguredVramCapMiB(UInt32(max(0, activeVM.vramCapMiB ?? 0)))
             HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, activeVM.refreshRateHz ?? 60)))
             if gpuMode == 1 && henge_virtio_gpu_has_virglrenderer() {
@@ -1205,6 +1208,15 @@ struct HengeLinuxApp: App {
                     vmName: activeVM.name,
                     distroTag: activeVM.distroTag,
                     gpuBackend: $jitClient.gpuBackend,
+                    vulkanIcdPref: Binding(
+                        get: { vmStore.selectedMachine.vulkanIcdPref ?? 0 },
+                        set: { newVal in
+                            var copy = vmStore.selectedMachine
+                            copy.vulkanIcdPref = (newVal > 0) ? newVal : nil
+                            vmStore.updateMachine(copy)
+                            HengeVMBridge.shared.setConfiguredVulkanIcdPref(Int32(newVal))
+                        }
+                    ),
                     vramCapMiB: Binding(
                         get: { vmStore.selectedMachine.vramCapMiB ?? 0 },
                         set: { newVal in
