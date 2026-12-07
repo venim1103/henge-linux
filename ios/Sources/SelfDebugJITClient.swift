@@ -129,6 +129,9 @@ final class SelfDebugJITClient: ObservableObject {
     @Published private(set) var uefiStatusText: String = "Missing (Import code.fd & vars.fd)"
     @Published private(set) var containerFiles: [ContainerFileEntry] = []
 
+    private var activeProbeTask: Task<Void, Never>?
+    private var activePrepareTask: Task<Void, Never>?
+
     static let jitStrategyDefaultsKey: String = "jitStrategyOverride"
     nonisolated static let jitSelftestInProgressKey: String = "jitSelftestInProgress"
     static let defaultJitPoolMiB: Int = 384
@@ -572,6 +575,13 @@ final class SelfDebugJITClient: ObservableObject {
     /// iOS 18 classic `CS_DEBUGGED` is already attached, avoiding debugger timeouts during
     /// first-boot disk unpacking. Silent no-op when no debugger is attached.
     func probeIfDebuggerAttached() async {
+        if let existingProbe = activeProbeTask {
+            await existingProbe.value
+            return
+        }
+        if activePrepareTask != nil {
+            return
+        }
         switch state {
         case .blessed, .requestingExtension:
             return
@@ -583,23 +593,47 @@ final class SelfDebugJITClient: ObservableObject {
             (mode == HENGE_JIT_MODE_CLASSIC && henge_txm_is_cs_debugged())
         guard readyToAcquire else { return }
 
-        let previousState = state
-        state = .requestingExtension
-        let poolBytes = Self.recommendedJitPoolMiB * 1024 * 1024
-        let fastProbe = await Self.probeAcquirePool(poolBytes: poolBytes, maxAttempts: 1, intervalNs: 0)
-        if fastProbe.acquired {
-            extensionDiagnostic = nil
-            state = .blessed(poolMiB: fastProbe.poolMiB, ledgerExempt: fastProbe.ledgerExempt)
-        } else {
-            state = previousState
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let previousState = self.state
+            self.state = .requestingExtension
+            let poolBytes = Self.recommendedJitPoolMiB * 1024 * 1024
+            let fastProbe = await Self.probeAcquirePool(poolBytes: poolBytes, maxAttempts: 1, intervalNs: 0)
+            if fastProbe.acquired {
+                self.extensionDiagnostic = nil
+                self.state = .blessed(poolMiB: fastProbe.poolMiB, ledgerExempt: fastProbe.ledgerExempt)
+            } else {
+                self.state = previousState
+            }
+            self.activeProbeTask = nil
         }
+        activeProbeTask = task
+        await task.value
     }
 
     func prepareSession() async {
+        if let probe = activeProbeTask {
+            await probe.value
+        }
         if case .blessed = state {
             return
         }
-        if case .requestingExtension = state {
+        if let existing = activePrepareTask {
+            await existing.value
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.activePrepareTask = nil }
+            await self.runPrepareSession()
+        }
+        activePrepareTask = task
+        await task.value
+    }
+
+    private func runPrepareSession() async {
+        if case .blessed = state {
             return
         }
 
@@ -716,7 +750,7 @@ final class SelfDebugJITClient: ObservableObject {
         maxAttempts: Int,
         intervalNs: UInt64
     ) async -> PoolAcquireProbeResult {
-        await Task.detached(priority: .userInitiated) {
+        let detached = Task.detached(priority: .userInitiated) {
             var pool = HengeJitPool()
             let attempts = max(1, maxAttempts)
             for idx in 0..<attempts {
@@ -750,7 +784,12 @@ final class SelfDebugJITClient: ObservableObject {
                 ledgerExempt: henge_txm_is_cs_debugged(),
                 status: copyCurrentJitStatus()
             )
-        }.value
+        }
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 
     private nonisolated static func copyCurrentJitStatus() -> String {
