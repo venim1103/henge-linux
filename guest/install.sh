@@ -476,24 +476,36 @@ if command -v apt-get >/dev/null 2>&1; then
 elif command -v dnf >/dev/null 2>&1; then
     dnf install -y --setopt=install_weak_deps=False \
         lxqt-session lxqt-panel lxqt-runner lxqt-config lxqt-themes openbox \
-        sddm qterminal pcmanfm-qt xorg-x11-server-Xorg xorg-x11-drv-fbdev dbus-x11 \
+        sddm qterminal pcmanfm-qt xorg-x11-server-Xorg dbus-x11 \
         mesa-dri-drivers mesa-libEGL mesa-libGLES
-    dnf install -y --setopt=install_weak_deps=False mesa-vulkan-drivers vulkan-tools 2>/dev/null || true
+    FEDORA_OPT_PKGS="xorg-x11-drv-fbdev xorg-x11-drv-libinput xkeyboard-config xkbcomp dejavu-sans-fonts breeze-icon-theme hicolor-icon-theme lxqt-qtplugin lxqt-policykit lxqt-notificationd mesa-vulkan-drivers vulkan-tools glx-utils"
+    if ! dnf install -y --setopt=install_weak_deps=False --skip-unavailable $FEDORA_OPT_PKGS 2>/dev/null; then
+        for opt_pkg in $FEDORA_OPT_PKGS; do
+            dnf install -y --setopt=install_weak_deps=False "$opt_pkg" 2>/dev/null || true
+        done
+    fi
     if [ "$SESSION_PREF" = "wayland" ]; then
+        dnf install -y --setopt=install_weak_deps=False --skip-unavailable labwc lxqt-wayland-session xorg-x11-server-Xwayland 2>/dev/null || \
         dnf install -y --setopt=install_weak_deps=False labwc lxqt-wayland-session xorg-x11-server-Xwayland 2>/dev/null || true
     fi
     systemctl set-default graphical.target >/dev/null 2>&1 || true
-    systemctl enable sddm >/dev/null 2>&1 || true
+    systemctl enable --force sddm >/dev/null 2>&1 || true
 elif command -v zypper >/dev/null 2>&1; then
     zypper --non-interactive install --no-recommends \
-        lxqt-session lxqt-panel lxqt-config openbox sddm qterminal pcmanfm-qt \
-        xorg-x11-server xf86-video-fbdev Mesa-dri Mesa-gallium Mesa-libEGL1
-    zypper --non-interactive install --no-recommends libvulkan_virtio vulkan-tools 2>/dev/null || true
+        lxqt-session lxqt-panel lxqt-runner lxqt-config lxqt-themes lxqt-qtplugin \
+        lxqt-policykit lxqt-notificationd openbox sddm qterminal pcmanfm-qt \
+        xorg-x11-server xf86-input-libinput xkeyboard-config xkbcomp \
+        dejavu-fonts hicolor-icon-theme dbus-1-tools polkit \
+        Mesa-dri Mesa-libEGL1
+    for opt_pkg in xf86-video-fbdev libinput-udev kf6-breeze-icons breeze5-icons wallpaper-branding-openSUSE libvulkan_virtio vulkan-tools Mesa-demo-x; do
+        zypper --non-interactive --no-refresh install --no-recommends "$opt_pkg" 2>/dev/null || true
+    done
     if [ "$SESSION_PREF" = "wayland" ]; then
-        zypper --non-interactive install --no-recommends labwc lxqt-wayland-session xwayland 2>/dev/null || true
+        zypper --non-interactive --no-refresh install --no-recommends labwc lxqt-wayland-session xwayland 2>/dev/null || true
     fi
     systemctl set-default graphical.target >/dev/null 2>&1 || true
-    systemctl enable sddm >/dev/null 2>&1 || true
+    systemctl enable --force sddm >/dev/null 2>&1 || true
+    systemctl enable polkit >/dev/null 2>&1 || true
 elif command -v apk >/dev/null 2>&1; then
     apk update
     apk add xorg-server xf86-video-fbdev xf86-input-libinput eudev \
@@ -541,21 +553,68 @@ exec "$@"
 ZEOF
 chmod 0755 /usr/local/bin/henge-gl-zink
 
+# Provide a default desktop wallpaper/background when minimal images ship none (avoids solid black desktop)
+if [ ! -s /etc/xdg/pcmanfm-qt/lxqt/settings.conf ]; then
+    WALLPAPER=""
+    for wp in \
+        /usr/share/wallpapers/openSUSEdefault/contents/images/*.jpg \
+        /usr/share/wallpapers/openSUSEdefault/contents/images/*.png \
+        /usr/share/lxqt/wallpapers/* \
+        /usr/share/lxqt/themes/*/wallpaper.* \
+        /usr/share/lxqt/themes/*/*.png \
+        /usr/share/lxqt/themes/*/*.jpg; do
+        if [ -f "$wp" ]; then
+            WALLPAPER="$wp"
+            break
+        fi
+    done
+    mkdir -p /etc/xdg/pcmanfm-qt/lxqt
+    if [ -n "$WALLPAPER" ]; then
+        cat <<WEOF > /etc/xdg/pcmanfm-qt/lxqt/settings.conf
+[Desktop]
+BgColor=#1e293b
+Wallpaper=${WALLPAPER}
+WallpaperMode=zoom
+WEOF
+    else
+        cat <<'WEOF' > /etc/xdg/pcmanfm-qt/lxqt/settings.conf
+[Desktop]
+BgColor=#1e293b
+WallpaperMode=color
+WEOF
+    fi
+fi
+
 if [ -x /usr/local/sbin/henge-xorg-autodetect ]; then
     /usr/local/sbin/henge-xorg-autodetect || true
 elif [ -e /dev/dri/card0 ]; then
     rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
     printf '[henge-desktop] /dev/dri/card0 detected; using native KMS modesetting.\n'
 else
-    mkdir -p /etc/X11/xorg.conf.d
-    cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
+    HAS_FBDEV_DRV=0
+    for drv in /usr/lib64/xorg/modules/drivers/fbdev_drv.so /usr/lib/xorg/modules/drivers/fbdev_drv.so /usr/lib/*/xorg/modules/drivers/fbdev_drv.so; do
+        if [ -f "$drv" ]; then
+            HAS_FBDEV_DRV=1
+            break
+        fi
+    done
+    if [ "$HAS_FBDEV_DRV" -eq 1 ]; then
+        mkdir -p /etc/X11/xorg.conf.d
+        cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
 Section "Device"
     Identifier "EFIFB"
     Driver "fbdev"
     Option "fbdev" "/dev/fb0"
 EndSection
 XEOF
-    printf '[henge-desktop] Configured /etc/X11/xorg.conf.d/10-fbdev.conf for UEFI GOP.\n'
+        printf '[henge-desktop] Configured /etc/X11/xorg.conf.d/10-fbdev.conf for UEFI GOP.\n'
+    else
+        rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
+    fi
+fi
+
+if [ ! -e /dev/dri/card0 ] && [ ! -e /etc/X11/xorg.conf.d/10-fbdev.conf ]; then
+    printf '[henge-desktop] Warning: no /dev/dri/card0 and no Xorg fbdev_drv.so present; switch Hardware -> Display Adapter to 2D VirtIO-GPU KMS or Hybrid 3D for graphical sessions.\n' >&2
 fi
 
 if [ -d /etc/udev/rules.d ] || command -v udevadm >/dev/null 2>&1; then
@@ -689,13 +748,24 @@ elif [ -e /dev/fb0 ]; then
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/20-henge-kms.conf
-        cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
+        HAS_FBDEV_DRV=0
+        for drv in /usr/lib64/xorg/modules/drivers/fbdev_drv.so /usr/lib/xorg/modules/drivers/fbdev_drv.so /usr/lib/*/xorg/modules/drivers/fbdev_drv.so; do
+            if [ -f "$drv" ]; then
+                HAS_FBDEV_DRV=1
+                break
+            fi
+        done
+        if [ "$HAS_FBDEV_DRV" -eq 1 ]; then
+            cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
 Section "Device"
     Identifier "EFIFB"
     Driver "fbdev"
     Option "fbdev" "/dev/fb0"
 EndSection
 XEOF
+        else
+            rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
+        fi
     fi
 fi
 EOF
@@ -796,11 +866,12 @@ EOF
 chmod 0755 "$BIN_DIR/henge-resize"
 
 cat <<EOF > /etc/profile.d/henge-serial-term.sh
-# Upgrade PL011 ttyAMA0 from vt220 to xterm-256color and sync rows/cols automatically.
+# Upgrade PL011 ttyAMA0 from vt220 to xterm-256color, align erase with DEL (0x7F), and sync rows/cols.
 case "\$(tty 2>/dev/null || true)" in
     /dev/ttyAMA*)
         unset LINES COLUMNS
         export TERM=xterm-256color
+        stty erase '^?' </dev/tty 2>/dev/null || true
         if [ -x "${BIN_DIR}/henge-resize" ]; then
             "${BIN_DIR}/henge-resize" || true
         fi
@@ -818,10 +889,69 @@ EOF
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 
+# Ensure sudo finds Henge helpers on distros whose sudo secure_path omits /usr/local/bin (e.g. openSUSE)
+if [ "$PREFIX" = "/usr/local" ] && [ -d /usr/bin ] && [ -w /usr/bin ]; then
+    for cmd in henge-install-desktop henge-gl-zink henge-resize; do
+        if [ -x "$BIN_DIR/$cmd" ] && { [ ! -e "/usr/bin/$cmd" ] || [ -L "/usr/bin/$cmd" ]; }; then
+            ln -sf "$BIN_DIR/$cmd" "/usr/bin/$cmd" 2>/dev/null || true
+        fi
+    done
+fi
+
+# 12. Fix openSUSE classic GRUB2 gfxterm error and ensure live kernel/systemd boot logs stream to ttyAMA0
+case "$DISTRO_ID" in
+    opensuse*)
+        if [ -f /etc/default/grub ] && [ ! -d /boot/efi/loader/entries ]; then
+            awk '
+                /^GRUB_TERMINAL(_INPUT|_OUTPUT)?=/ { next }
+                /^GRUB_CMDLINE_LINUX_DEFAULT="/ {
+                    val = substr($0, length("GRUB_CMDLINE_LINUX_DEFAULT=\"") + 1)
+                    sub(/"[[:space:]]*$/, "", val)
+                    n = split(val, toks, /[[:space:]]+/)
+                    out = ""
+                    for (i = 1; i <= n; i++) {
+                        t = toks[i]
+                        if (t == "" || t == "quiet" || t == "splash" ||
+                            index(t, "splash=") == 1 ||
+                            index(t, "console=") == 1 ||
+                            index(t, "systemd.show_status=") == 1) {
+                            continue
+                        }
+                        out = (out == "" ? t : out " " t)
+                    }
+                    suffix = "console=tty0 console=ttyAMA0,115200 systemd.show_status=true"
+                    out = (out == "" ? suffix : out " " suffix)
+                    print "GRUB_CMDLINE_LINUX_DEFAULT=\"" out "\""
+                    next
+                }
+                { print }
+                END {
+                    print "GRUB_TERMINAL_INPUT=\"console\""
+                    print "GRUB_TERMINAL_OUTPUT=\"console\""
+                }
+            ' /etc/default/grub > "$TMP_DIR/grub.new" 2>/dev/null || true
+            if [ -s "$TMP_DIR/grub.new" ] && ! cmp -s "$TMP_DIR/grub.new" /etc/default/grub 2>/dev/null; then
+                cat "$TMP_DIR/grub.new" > /etc/default/grub
+                GRUB_MKCFG=""
+                if [ -x /usr/sbin/grub2-mkconfig ]; then
+                    GRUB_MKCFG="/usr/sbin/grub2-mkconfig"
+                elif command -v grub2-mkconfig >/dev/null 2>&1; then
+                    GRUB_MKCFG="grub2-mkconfig"
+                fi
+                if [ -n "$GRUB_MKCFG" ] && [ -f /boot/grub2/grub.cfg ]; then
+                    "$GRUB_MKCFG" -o /boot/grub2/grub.cfg >/dev/null 2>&1 || true
+                    printf '[henge-install] Updated openSUSE GRUB2 (console terminal + ttyAMA0 boot logs).\n'
+                fi
+            fi
+        fi
+        ;;
+esac
+
 case "$(tty </dev/tty 2>/dev/null || true)" in
     /dev/ttyAMA*)
+        stty erase '^?' </dev/tty 2>/dev/null || true
         "$BIN_DIR/henge-resize" || true
-        printf '[henge-install] Synced ttyAMA0 size now. Tap Fit (or run: exec bash -l) to activate TERM=xterm-256color in this shell.\n'
+        printf '[henge-install] Synced ttyAMA0 size and backspace (^?) now. Tap Fit (or run: exec bash -l) to activate TERM=xterm-256color in this shell.\n'
         ;;
 esac
 printf '[henge-install] Installed henge-resize and /etc/profile.d/henge-serial-term.sh (ttyAMA0 xterm-256color).\n'
