@@ -504,43 +504,73 @@ static atomic_bool g_guest_hid_bridge_ready = false;
 static atomic_bool g_guest_hid_bridge_v2 = false;
 static size_t g_hid_ready_match_pos = 0U;
 static size_t g_hid_v2_match_pos = 0U;
+static size_t g_hid_reset_psci_pos = 0U;
+static size_t g_hid_reset_reboot_pos = 0U;
+static size_t g_hid_reset_uefi_pos = 0U;
+
+static bool advance_token_match(char ch, const char *token, size_t token_len, size_t *pos) {
+    if (ch == token[*pos]) {
+        (*pos)++;
+        if (*pos == token_len) {
+            *pos = 0U;
+            return true;
+        }
+    } else {
+        *pos = (ch == token[0]) ? 1U : 0U;
+    }
+    return false;
+}
 
 static void scan_guest_hid_ready_locked(const char *data, size_t len) {
     static const char kToken[] = "HENGE_HID_READY";
     static const char kTokenV2[] = "HENGE_HID_READY_V2";
+    static const char kResetPsci[] = "PSCI SYSTEM_RESET";
+    static const char kResetReboot[] = "reboot: Restarting system";
+    static const char kResetUefi[] = "UEFI firmware";
     const size_t kTokenLen = sizeof(kToken) - 1U;
     const size_t kTokenV2Len = sizeof(kTokenV2) - 1U;
+    const size_t kResetPsciLen = sizeof(kResetPsci) - 1U;
+    const size_t kResetRebootLen = sizeof(kResetReboot) - 1U;
+    const size_t kResetUefiLen = sizeof(kResetUefi) - 1U;
     bool ready = atomic_load_explicit(&g_guest_hid_bridge_ready, memory_order_relaxed);
     bool v2 = atomic_load_explicit(&g_guest_hid_bridge_v2, memory_order_relaxed);
-    if (ready && v2) {
-        return;
-    }
     for (size_t i = 0U; i < len; ++i) {
         char ch = data[i];
+        if (ready) {
+            bool reset_hit = advance_token_match(ch, kResetPsci, kResetPsciLen, &g_hid_reset_psci_pos) ||
+                             advance_token_match(ch, kResetReboot, kResetRebootLen, &g_hid_reset_reboot_pos) ||
+                             advance_token_match(ch, kResetUefi, kResetUefiLen, &g_hid_reset_uefi_pos);
+            if (reset_hit) {
+                atomic_store_explicit(&g_guest_hid_bridge_ready, false, memory_order_release);
+                atomic_store_explicit(&g_guest_hid_bridge_v2, false, memory_order_release);
+                g_hid_ready_match_pos = 0U;
+                g_hid_v2_match_pos = 0U;
+                g_hid_reset_psci_pos = 0U;
+                g_hid_reset_reboot_pos = 0U;
+                g_hid_reset_uefi_pos = 0U;
+                ready = false;
+                v2 = false;
+                continue;
+            }
+        }
         if (!ready) {
-            if (ch == kToken[g_hid_ready_match_pos]) {
-                g_hid_ready_match_pos++;
-                if (g_hid_ready_match_pos == kTokenLen) {
-                    atomic_store_explicit(&g_guest_hid_bridge_ready, true, memory_order_release);
-                    g_hid_ready_match_pos = 0U;
-                    ready = true;
-                }
-            } else {
-                g_hid_ready_match_pos = (ch == kToken[0]) ? 1U : 0U;
+            if (advance_token_match(ch, kToken, kTokenLen, &g_hid_ready_match_pos)) {
+                atomic_store_explicit(&g_guest_hid_bridge_ready, true, memory_order_release);
+                g_hid_reset_psci_pos = 0U;
+                g_hid_reset_reboot_pos = 0U;
+                g_hid_reset_uefi_pos = 0U;
+                ready = true;
             }
         }
         if (!v2) {
-            if (ch == kTokenV2[g_hid_v2_match_pos]) {
-                g_hid_v2_match_pos++;
-                if (g_hid_v2_match_pos == kTokenV2Len) {
-                    atomic_store_explicit(&g_guest_hid_bridge_ready, true, memory_order_release);
-                    atomic_store_explicit(&g_guest_hid_bridge_v2, true, memory_order_release);
-                    g_hid_v2_match_pos = 0U;
-                    ready = true;
-                    v2 = true;
-                }
-            } else {
-                g_hid_v2_match_pos = (ch == kTokenV2[0]) ? 1U : 0U;
+            if (advance_token_match(ch, kTokenV2, kTokenV2Len, &g_hid_v2_match_pos)) {
+                atomic_store_explicit(&g_guest_hid_bridge_ready, true, memory_order_release);
+                atomic_store_explicit(&g_guest_hid_bridge_v2, true, memory_order_release);
+                g_hid_reset_psci_pos = 0U;
+                g_hid_reset_reboot_pos = 0U;
+                g_hid_reset_uefi_pos = 0U;
+                ready = true;
+                v2 = true;
             }
         }
     }
@@ -862,6 +892,9 @@ void hengelinux_reset_guest_hid_bridge_ready(void) {
     pthread_mutex_lock(&g_console_mutex);
     g_hid_ready_match_pos = 0U;
     g_hid_v2_match_pos = 0U;
+    g_hid_reset_psci_pos = 0U;
+    g_hid_reset_reboot_pos = 0U;
+    g_hid_reset_uefi_pos = 0U;
     atomic_store_explicit(&g_guest_hid_bridge_ready, false, memory_order_release);
     atomic_store_explicit(&g_guest_hid_bridge_v2, false, memory_order_release);
     pthread_mutex_unlock(&g_console_mutex);

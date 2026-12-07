@@ -62,7 +62,7 @@ has_existing_network_manager() {
     if [ -d /etc/netplan ] && ls /etc/netplan/*.yaml >/dev/null 2>&1; then
         return 0
     fi
-    if [ -f /etc/network/interfaces ] && grep -q 'iface ' /etc/network/interfaces 2>/dev/null; then
+    if [ -f /etc/network/interfaces ] && awk '/^[[:space:]]*iface[[:space:]]+/ && $2 != "lo" { found=1; exit } END { exit (found ? 0 : 1) }' /etc/network/interfaces 2>/dev/null; then
         return 0
     fi
     if [ -d /etc/systemd/network ] && ls /etc/systemd/network/*.network >/dev/null 2>&1; then
@@ -237,6 +237,7 @@ auto eth0
 iface eth0 inet dhcp
 EOF
         rc-update add networking boot >/dev/null 2>&1 || true
+        ifup eth0 >/dev/null 2>&1 || true
         printf '[henge-install] Configured fallback OpenRC DHCP on eth0.\n'
     elif [ "$INIT_SYS" = "runit" ] && [ -d /etc/sv/dhcpcd ]; then
         ln -sf /etc/sv/dhcpcd /var/service/dhcpcd 2>/dev/null || true
@@ -454,12 +455,11 @@ if command -v apt-get >/dev/null 2>&1; then
         lxqt-themes breeze-icon-theme hicolor-icon-theme fonts-dejavu-core \
         desktop-file-utils shared-mime-info dbus-x11 scrot \
         libgl1-mesa-dri libegl-mesa0 libgles2 mesa-utils
-    for opt_pkg in lxqt-menu-data lxmenu-data lxqt-config lxqt-runner lxqt-notificationd featherpad; do
+    for opt_pkg in lxqt-menu-data lxmenu-data lxqt-config lxqt-runner lxqt-notificationd lxqt-policykit lxqt-qtplugin featherpad; do
         apt-get install -y --no-install-recommends "$opt_pkg" 2>/dev/null || true
     done
     if [ "$SESSION_PREF" = "wayland" ]; then
-        apt-get install -y --no-install-recommends labwc xwayland wayland-protocols 2>/dev/null || true
-        apt-get install -y --no-install-recommends lxqt-wayland-session 2>/dev/null || true
+        apt-get install -y --no-install-recommends lxqt-wayland-session labwc xwayland wayland-protocols 2>/dev/null || true
     fi
     if [ "$DISTRO" = "ubuntu" ]; then
         if apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" 2>/dev/null; then
@@ -472,7 +472,7 @@ if command -v apt-get >/dev/null 2>&1; then
         printf '[henge-desktop] Skipping default Vulkan WSI packages on Debian 13 (verify Mesa >= 26.2 before enabling Venus WSI).\n'
     fi
     systemctl set-default graphical.target >/dev/null 2>&1 || true
-    systemctl enable sddm >/dev/null 2>&1 || true
+    systemctl enable --force sddm >/dev/null 2>&1 || true
 elif command -v dnf >/dev/null 2>&1; then
     dnf install -y --setopt=install_weak_deps=False \
         lxqt-session lxqt-panel lxqt-runner lxqt-config lxqt-themes openbox \
@@ -582,6 +582,36 @@ WEOF
 BgColor=#1e293b
 WallpaperMode=color
 WEOF
+    fi
+fi
+
+# Seed SDDM default session to LXQt so bare labwc.desktop (alphabetically first) is never preselected
+DEFAULT_SESSION=""
+if [ "$SESSION_PREF" = "wayland" ]; then
+    for s in /usr/share/wayland-sessions/lxqt-wayland.desktop /usr/share/wayland-sessions/*lxqt*.desktop; do
+        if [ -f "$s" ]; then
+            DEFAULT_SESSION="$s"
+            break
+        fi
+    done
+fi
+if [ -z "$DEFAULT_SESSION" ]; then
+    for s in /usr/share/xsessions/lxqt.desktop /usr/share/xsessions/*lxqt*.desktop; do
+        if [ -f "$s" ]; then
+            DEFAULT_SESSION="$s"
+            break
+        fi
+    done
+fi
+if [ -n "$DEFAULT_SESSION" ]; then
+    mkdir -p /var/lib/sddm
+    if [ ! -s /var/lib/sddm/state.conf ] || grep -q 'labwc\.desktop' /var/lib/sddm/state.conf 2>/dev/null; then
+        cat <<SEOF > /var/lib/sddm/state.conf
+[Last]
+Session=${DEFAULT_SESSION}
+SEOF
+        chown sddm:sddm /var/lib/sddm /var/lib/sddm/state.conf 2>/dev/null || true
+        printf '[henge-desktop] Default SDDM session set to %s.\n' "$DEFAULT_SESSION"
     fi
 fi
 

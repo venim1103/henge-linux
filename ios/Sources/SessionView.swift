@@ -591,8 +591,6 @@ struct SessionView: View {
             HStack(spacing: compact ? 6 : 8) {
                 hidPulseButton("PgUp", usage: 0x4B, compact: compact)
                 hidPulseButton("PgDn", usage: 0x4E, compact: compact)
-                hidPulseButton("Home", usage: 0x4A, compact: compact)
-                hidPulseButton("End", usage: 0x4D, compact: compact)
                 hidPulseButton("Ins", usage: 0x49, repeatable: false, compact: compact)
                 hidPulseButton("Del", usage: 0x4C, compact: compact)
                 modifierToggle("Ctrl", isOn: $ctrlActive, compact: compact)
@@ -627,6 +625,8 @@ struct SessionView: View {
                 hidPulseButton("↓", usage: 0x51, compact: compact)
                 hidPulseButton("←", usage: 0x50, compact: compact)
                 hidPulseButton("→", usage: 0x4F, compact: compact)
+                hidPulseButton("Home", usage: 0x4A, compact: compact)
+                hidPulseButton("End", usage: 0x4D, compact: compact)
                 hidPulseButton("F1", usage: 0x3A, repeatable: false, compact: compact)
                 hidPulseButton("F2", usage: 0x3B, repeatable: false, compact: compact)
                 hidPulseButton("F3", usage: 0x3C, repeatable: false, compact: compact)
@@ -2496,17 +2496,25 @@ private struct InteractiveSerialTerminalView: View {
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: compactBar ? 6 : 8) {
+                        Button("Fit \(gridCols)×\(gridRows)") {
+                            syncedCols = gridCols
+                            syncedRows = gridRows
+                            enqueue(.sendSequence(
+                                UUID(),
+                                "unset LINES COLUMNS; export TERM=xterm-256color; stty rows \(gridRows) cols \(gridCols)\r"
+                            ))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(compactBar ? .mini : .small)
+                        .font(.caption.monospaced())
+                        .tint(inAlternateScreen ? .secondary : (needsSizeSync ? .orange : .green))
+                        .disabled(inAlternateScreen)
+
                         TermRepeatKeyButton(label: "PgUp") {
                             enqueue(.sendSequence(UUID(), "\u{1B}[5~"))
                         }
                         TermRepeatKeyButton(label: "PgDn") {
                             enqueue(.sendSequence(UUID(), "\u{1B}[6~"))
-                        }
-                        TermRepeatKeyButton(label: "Home") {
-                            enqueue(.sendSequence(UUID(), "\u{1B}[H"))
-                        }
-                        TermRepeatKeyButton(label: "End") {
-                            enqueue(.sendSequence(UUID(), "\u{1B}[F"))
                         }
                         termSeqButton("Ins", seq: "\u{1B}[2~")
                         TermRepeatKeyButton(label: "Del") {
@@ -2542,6 +2550,12 @@ private struct InteractiveSerialTerminalView: View {
                         termArrowButton("↓", dir: "B")
                         termArrowButton("←", dir: "D")
                         termArrowButton("→", dir: "C")
+                        TermRepeatKeyButton(label: "Home") {
+                            enqueue(.sendSequence(UUID(), "\u{1B}[H"))
+                        }
+                        TermRepeatKeyButton(label: "End") {
+                            enqueue(.sendSequence(UUID(), "\u{1B}[F"))
+                        }
                         termSeqButton("F1", seq: "\u{1B}OP")
                         termSeqButton("F2", seq: "\u{1B}OQ")
                         termSeqButton("F3", seq: "\u{1B}OR")
@@ -2560,20 +2574,6 @@ private struct InteractiveSerialTerminalView: View {
                         .buttonStyle(.bordered)
                         .controlSize(compactBar ? .mini : .small)
                         .font(.caption.monospaced())
-
-                        Button("Fit \(gridCols)×\(gridRows)") {
-                            syncedCols = gridCols
-                            syncedRows = gridRows
-                            enqueue(.sendSequence(
-                                UUID(),
-                                "unset LINES COLUMNS; export TERM=xterm-256color; stty rows \(gridRows) cols \(gridCols)\r"
-                            ))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(compactBar ? .mini : .small)
-                        .font(.caption.monospaced())
-                        .tint(inAlternateScreen ? .secondary : (needsSizeSync ? .orange : .green))
-                        .disabled(inAlternateScreen)
 
                         Button("Copy") {
                             enqueue(.copyScreen(UUID()))

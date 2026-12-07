@@ -198,6 +198,20 @@ static bool str_eq_ci(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+static bool str_starts_with_ci(const char *s, const char *prefix) {
+    if (s == NULL || prefix == NULL) {
+        return false;
+    }
+    while (*prefix != '\0') {
+        if (*s == '\0' || tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) {
+            return false;
+        }
+        s++;
+        prefix++;
+    }
+    return true;
+}
+
 static const char *resolve_default_shell_for_distro(const char *distro_tag) {
     if (distro_tag == NULL || distro_tag[0] == '\0') {
         return "/bin/sh";
@@ -335,13 +349,73 @@ int henge_cidata_write_image(const char *out_path,
 
     if (user_len > 0 && (size_t)user_len < sizeof(user_data) && distro_tag != NULL) {
         int extra = 0;
+        if (str_eq_ci(distro_tag, "alpine")) {
+            extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
+                             "  - path: /etc/network/interfaces\n"
+                             "    permissions: '0644'\n"
+                             "    content: |\n"
+                             "      auto lo\n"
+                             "      iface lo inet loopback\n"
+                             "\n"
+                             "      auto eth0\n"
+                             "      iface eth0 inet dhcp\n");
+        } else if (str_starts_with_ci(distro_tag, "opensuse")) {
+            extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
+                             "  - path: /usr/local/sbin/henge-opensuse-grub-fix\n"
+                             "    permissions: '0755'\n"
+                             "    content: |\n"
+                             "      #!/bin/sh\n"
+                             "      if [ -f /etc/default/grub ] && [ ! -d /boot/efi/loader/entries ]; then\n"
+                             "        TMP=\"/tmp/henge-grub.$$\"\n"
+                             "        sed -E \\\n"
+                             "          -e '/^GRUB_CMDLINE_LINUX_DEFAULT=/ { s/\\bquiet\\b//g; s/\\bsplash=[^ \"]*//g; s/\\bconsole=[^ \"]*//g; s/\\bsystemd\\.show_status=[^ \"]*//g; s/  +/ /g; s/=\" /=\"/; s/ \"/\"/; s/\"$/ console=tty0 console=ttyAMA0,115200 systemd.show_status=true\"/; }' \\\n"
+                             "          -e '/^GRUB_TERMINAL(_INPUT|_OUTPUT)?=/d' \\\n"
+                             "          /etc/default/grub > \"$TMP\"\n"
+                             "        printf 'GRUB_TERMINAL_INPUT=\"console\"\\nGRUB_TERMINAL_OUTPUT=\"console\"\\n' >> \"$TMP\"\n"
+                             "        if [ -s \"$TMP\" ] && ! cmp -s \"$TMP\" /etc/default/grub; then\n"
+                             "          cat \"$TMP\" > /etc/default/grub\n"
+                             "          if [ -x /usr/sbin/grub2-mkconfig ] && [ -f /boot/grub2/grub.cfg ]; then\n"
+                             "            if /usr/sbin/grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1; then\n"
+                             "              : > /run/henge-grub-updated\n"
+                             "            fi\n"
+                             "          fi\n"
+                             "        fi\n"
+                             "        rm -f \"$TMP\"\n"
+                             "      fi\n");
+        }
+        if (extra < 0 || (size_t)(user_len + extra) >= sizeof(user_data)) {
+            user_len = -1;
+        } else {
+            user_len += extra;
+        }
+    }
+
+    if (user_len > 0 && (size_t)user_len < sizeof(user_data) && distro_tag != NULL) {
+        int extra = 0;
         if (str_eq_ci(distro_tag, "ubuntu")) {
             extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
                              "runcmd:\n"
                              "  - [sh, -c, \"if [ -x /bin/bash ]; then chsh -s /bin/bash %s 2>/dev/null || true; fi\"]\n"
                              "  - [sh, -c, \"systemctl disable --now snapd.service snapd.socket snapd.seeded.service unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer multipathd.service multipathd.socket ModemManager.service 2>/dev/null || true\"]\n",
                              username);
-        } else if (!str_eq_ci(distro_tag, "alpine") && !str_eq_ci(distro_tag, "void")) {
+        } else if (str_eq_ci(distro_tag, "alpine")) {
+            extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
+                             "runcmd:\n"
+                             "  - [sh, -c, \"rc-update add networking boot 2>/dev/null || true; ifup eth0 2>/dev/null || (ip link set eth0 up 2>/dev/null && udhcpc -i eth0 -n -q 2>/dev/null) || true\"]\n"
+                             "  - [sh, -c, \"apk add --no-cache curl 2>/dev/null || true\"]\n");
+        } else if (str_starts_with_ci(distro_tag, "opensuse")) {
+            extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
+                             "runcmd:\n"
+                             "  - [sh, -c, \"if [ -x /bin/bash ]; then chsh -s /bin/bash %s 2>/dev/null || true; fi\"]\n"
+                             "  - [sh, /usr/local/sbin/henge-opensuse-grub-fix]\n"
+                             "power_state:\n"
+                             "  delay: now\n"
+                             "  mode: reboot\n"
+                             "  message: \"Applying openSUSE serial console GRUB config\"\n"
+                             "  timeout: 30\n"
+                             "  condition: [test, -f, /run/henge-grub-updated]\n",
+                             username);
+        } else if (!str_eq_ci(distro_tag, "void")) {
             extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
                              "runcmd:\n"
                              "  - [sh, -c, \"if [ -x /bin/bash ]; then chsh -s /bin/bash %s 2>/dev/null || true; fi\"]\n",
