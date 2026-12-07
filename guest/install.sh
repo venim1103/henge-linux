@@ -478,7 +478,7 @@ elif command -v dnf >/dev/null 2>&1; then
         lxqt-session lxqt-panel lxqt-runner lxqt-config lxqt-themes openbox \
         sddm qterminal pcmanfm-qt xorg-x11-server-Xorg dbus-x11 \
         mesa-dri-drivers mesa-libEGL mesa-libGLES
-    FEDORA_OPT_PKGS="xorg-x11-drv-libinput xkeyboard-config xkbcomp dejavu-sans-fonts breeze-icon-theme hicolor-icon-theme lxqt-qtplugin lxqt-policykit lxqt-notificationd mesa-vulkan-drivers vulkan-tools glx-utils"
+    FEDORA_OPT_PKGS="xorg-x11-drv-fbdev xorg-x11-drv-libinput xkeyboard-config xkbcomp dejavu-sans-fonts breeze-icon-theme hicolor-icon-theme lxqt-qtplugin lxqt-policykit lxqt-notificationd mesa-vulkan-drivers vulkan-tools glx-utils"
     if ! dnf install -y --setopt=install_weak_deps=False --skip-unavailable $FEDORA_OPT_PKGS 2>/dev/null; then
         for opt_pkg in $FEDORA_OPT_PKGS; do
             dnf install -y --setopt=install_weak_deps=False "$opt_pkg" 2>/dev/null || true
@@ -497,7 +497,7 @@ elif command -v zypper >/dev/null 2>&1; then
         xorg-x11-server xf86-input-libinput xkeyboard-config xkbcomp \
         dejavu-fonts hicolor-icon-theme dbus-1-tools polkit \
         Mesa-dri Mesa-libEGL1
-    for opt_pkg in libinput-udev kf6-breeze-icons breeze5-icons wallpaper-branding-openSUSE libvulkan_virtio vulkan-tools Mesa-demo-x; do
+    for opt_pkg in xf86-video-fbdev libinput-udev kf6-breeze-icons breeze5-icons wallpaper-branding-openSUSE libvulkan_virtio vulkan-tools Mesa-demo-x; do
         zypper --non-interactive --no-refresh install --no-recommends "$opt_pkg" 2>/dev/null || true
     done
     if [ "$SESSION_PREF" = "wayland" ]; then
@@ -591,15 +591,30 @@ elif [ -e /dev/dri/card0 ]; then
     rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
     printf '[henge-desktop] /dev/dri/card0 detected; using native KMS modesetting.\n'
 else
-    mkdir -p /etc/X11/xorg.conf.d
-    cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
+    HAS_FBDEV_DRV=0
+    for drv in /usr/lib64/xorg/modules/drivers/fbdev_drv.so /usr/lib/xorg/modules/drivers/fbdev_drv.so /usr/lib/*/xorg/modules/drivers/fbdev_drv.so; do
+        if [ -f "$drv" ]; then
+            HAS_FBDEV_DRV=1
+            break
+        fi
+    done
+    if [ "$HAS_FBDEV_DRV" -eq 1 ]; then
+        mkdir -p /etc/X11/xorg.conf.d
+        cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
 Section "Device"
     Identifier "EFIFB"
     Driver "fbdev"
     Option "fbdev" "/dev/fb0"
 EndSection
 XEOF
-    printf '[henge-desktop] Configured /etc/X11/xorg.conf.d/10-fbdev.conf for UEFI GOP.\n'
+        printf '[henge-desktop] Configured /etc/X11/xorg.conf.d/10-fbdev.conf for UEFI GOP.\n'
+    else
+        rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
+    fi
+fi
+
+if [ ! -e /dev/dri/card0 ] && [ ! -e /etc/X11/xorg.conf.d/10-fbdev.conf ]; then
+    printf '[henge-desktop] Warning: no /dev/dri/card0 and no Xorg fbdev_drv.so present; switch Hardware -> Display Adapter to 2D VirtIO-GPU KMS or Hybrid 3D for graphical sessions.\n' >&2
 fi
 
 if [ -d /etc/udev/rules.d ] || command -v udevadm >/dev/null 2>&1; then
@@ -733,13 +748,24 @@ elif [ -e /dev/fb0 ]; then
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/20-henge-kms.conf
-        cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
+        HAS_FBDEV_DRV=0
+        for drv in /usr/lib64/xorg/modules/drivers/fbdev_drv.so /usr/lib/xorg/modules/drivers/fbdev_drv.so /usr/lib/*/xorg/modules/drivers/fbdev_drv.so; do
+            if [ -f "$drv" ]; then
+                HAS_FBDEV_DRV=1
+                break
+            fi
+        done
+        if [ "$HAS_FBDEV_DRV" -eq 1 ]; then
+            cat <<'XEOF' > /etc/X11/xorg.conf.d/10-fbdev.conf
 Section "Device"
     Identifier "EFIFB"
     Driver "fbdev"
     Option "fbdev" "/dev/fb0"
 EndSection
 XEOF
+        else
+            rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
+        fi
     fi
 fi
 EOF
