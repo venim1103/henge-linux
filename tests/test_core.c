@@ -1108,12 +1108,14 @@ static void test_cidata_fat16_generator(void) {
 
         const char *sdata = (const char *)(simg + 67U * 512U);
         size_t slen = (4224U - 67U) * 512U;
-        bool has_grub_fix = false, has_ttyama0 = false;
+        bool has_grub_fix = false, has_ttyama0 = false, has_power_state = false, has_marker = false;
         for (size_t i = 0U; i + 40U < slen; i++) {
             if (!has_grub_fix && memcmp(sdata + i, "henge-opensuse-grub-fix", 23U) == 0) has_grub_fix = true;
             if (!has_ttyama0 && memcmp(sdata + i, "console=tty0 console=ttyAMA0,115200", 35U) == 0) has_ttyama0 = true;
+            if (!has_power_state && memcmp(sdata + i, "power_state:\n  delay: now\n  mode: reboot", 40U) == 0) has_power_state = true;
+            if (!has_marker && memcmp(sdata + i, "/run/henge-grub-updated", 23U) == 0) has_marker = true;
         }
-        HENGE_CHECK(has_grub_fix && has_ttyama0);
+        HENGE_CHECK(has_grub_fix && has_ttyama0 && has_power_state && has_marker);
         free(simg);
         remove(suse_seed);
     }

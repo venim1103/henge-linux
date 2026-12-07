@@ -366,14 +366,21 @@ int henge_cidata_write_image(const char *out_path,
                              "    content: |\n"
                              "      #!/bin/sh\n"
                              "      if [ -f /etc/default/grub ] && [ ! -d /boot/efi/loader/entries ]; then\n"
-                             "        sed -i -E \\\n"
+                             "        TMP=\"/tmp/henge-grub.$$\"\n"
+                             "        sed -E \\\n"
                              "          -e '/^GRUB_CMDLINE_LINUX_DEFAULT=/ { s/\\bquiet\\b//g; s/\\bsplash=[^ \"]*//g; s/\\bconsole=[^ \"]*//g; s/\\bsystemd\\.show_status=[^ \"]*//g; s/  +/ /g; s/=\" /=\"/; s/ \"/\"/; s/\"$/ console=tty0 console=ttyAMA0,115200 systemd.show_status=true\"/; }' \\\n"
                              "          -e '/^GRUB_TERMINAL(_INPUT|_OUTPUT)?=/d' \\\n"
-                             "          /etc/default/grub\n"
-                             "        printf 'GRUB_TERMINAL_INPUT=\"console\"\\nGRUB_TERMINAL_OUTPUT=\"console\"\\n' >> /etc/default/grub\n"
-                             "        if [ -x /usr/sbin/grub2-mkconfig ] && [ -f /boot/grub2/grub.cfg ]; then\n"
-                             "          /usr/sbin/grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1 || true\n"
+                             "          /etc/default/grub > \"$TMP\"\n"
+                             "        printf 'GRUB_TERMINAL_INPUT=\"console\"\\nGRUB_TERMINAL_OUTPUT=\"console\"\\n' >> \"$TMP\"\n"
+                             "        if [ -s \"$TMP\" ] && ! cmp -s \"$TMP\" /etc/default/grub; then\n"
+                             "          cat \"$TMP\" > /etc/default/grub\n"
+                             "          if [ -x /usr/sbin/grub2-mkconfig ] && [ -f /boot/grub2/grub.cfg ]; then\n"
+                             "            if /usr/sbin/grub2-mkconfig -o /boot/grub2/grub.cfg >/dev/null 2>&1; then\n"
+                             "              : > /run/henge-grub-updated\n"
+                             "            fi\n"
+                             "          fi\n"
                              "        fi\n"
+                             "        rm -f \"$TMP\"\n"
                              "      fi\n");
         }
         if (extra < 0 || (size_t)(user_len + extra) >= sizeof(user_data)) {
@@ -400,7 +407,13 @@ int henge_cidata_write_image(const char *out_path,
             extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
                              "runcmd:\n"
                              "  - [sh, -c, \"if [ -x /bin/bash ]; then chsh -s /bin/bash %s 2>/dev/null || true; fi\"]\n"
-                             "  - [sh, /usr/local/sbin/henge-opensuse-grub-fix]\n",
+                             "  - [sh, /usr/local/sbin/henge-opensuse-grub-fix]\n"
+                             "power_state:\n"
+                             "  delay: now\n"
+                             "  mode: reboot\n"
+                             "  message: \"Applying openSUSE serial console GRUB config\"\n"
+                             "  timeout: 30\n"
+                             "  condition: [test, -f, /run/henge-grub-updated]\n",
                              username);
         } else if (!str_eq_ci(distro_tag, "void")) {
             extra = snprintf(user_data + user_len, sizeof(user_data) - (size_t)user_len,
