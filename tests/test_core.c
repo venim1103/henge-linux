@@ -650,7 +650,19 @@ static void test_console_log_capture(void) {
     hengelinux_console_append_line("\x1b]9998;HENGE_HID_READY_V2\x07");
     HENGE_CHECK(hengelinux_is_guest_hid_bridge_ready());
     HENGE_CHECK(hengelinux_is_guest_hid_bridge_v2());
-    hengelinux_reset_guest_hid_bridge_ready();
+    /* In-guest reboot / UEFI startup markers must auto-reset the HID bridge state. */
+    hengelinux_console_append_line("reboot: Restarting system");
+    HENGE_CHECK(!hengelinux_is_guest_hid_bridge_ready());
+    HENGE_CHECK(!hengelinux_is_guest_hid_bridge_v2());
+    hengelinux_console_append_line("\x1b]9998;HENGE_HID_READY_V2\x07");
+    HENGE_CHECK(hengelinux_is_guest_hid_bridge_ready());
+    HENGE_CHECK(hengelinux_is_guest_hid_bridge_v2());
+    hengelinux_console_append_line("UEFI firmware (version 2024.02)");
+    HENGE_CHECK(!hengelinux_is_guest_hid_bridge_ready());
+    HENGE_CHECK(!hengelinux_is_guest_hid_bridge_v2());
+    hengelinux_console_append_line("\x1b]9998;HENGE_HID_READY\x07");
+    HENGE_CHECK(hengelinux_is_guest_hid_bridge_ready());
+    hengelinux_console_append_line("PSCI SYSTEM_RESET");
     HENGE_CHECK(!hengelinux_is_guest_hid_bridge_ready());
     HENGE_CHECK(!hengelinux_is_guest_hid_bridge_v2());
 
@@ -1064,14 +1076,46 @@ static void test_cidata_fat16_generator(void) {
 
         const char *adata = (const char *)(aimg + 67U * 512U);
         size_t alen = (4224U - 67U) * 512U;
-        bool has_sh = false, has_snapd = false;
-        for (size_t i = 0U; i + 20U < alen; i++) {
+        bool has_sh = false, has_snapd = false, has_eth0 = false, has_curl = false;
+        for (size_t i = 0U; i + 25U < alen; i++) {
             if (!has_sh && memcmp(adata + i, "shell: /bin/sh\n", 15U) == 0) has_sh = true;
             if (!has_snapd && memcmp(adata + i, "snapd.service", 13U) == 0) has_snapd = true;
+            if (!has_eth0 && memcmp(adata + i, "iface eth0 inet dhcp", 20U) == 0) has_eth0 = true;
+            if (!has_curl && memcmp(adata + i, "apk add --no-cache curl", 23U) == 0) has_curl = true;
         }
-        HENGE_CHECK(has_sh && !has_snapd);
+        HENGE_CHECK(has_sh && !has_snapd && has_eth0 && has_curl);
         free(aimg);
         remove(alpine_seed);
+    }
+
+    {
+        const char *suse_seed = "build/test_cidata_opensuse.img";
+        HengeCidataConfig scfg;
+        memset(&scfg, 0, sizeof(scfg));
+        scfg.instance_id = "henge-opensuse-01";
+        scfg.hostname = "opensuse-ios";
+        scfg.username = "linux";
+        scfg.password = "linux";
+        scfg.distro_tag = "opensuse";
+        HENGE_CHECK(henge_cidata_write_image(suse_seed, &scfg, err, sizeof(err)) == 0);
+
+        FILE *sfp = fopen(suse_seed, "rb");
+        HENGE_CHECK(sfp != NULL);
+        uint8_t *simg = (uint8_t *)malloc(4224U * 512U);
+        HENGE_CHECK(simg != NULL);
+        HENGE_CHECK(fread(simg, 1U, 4224U * 512U, sfp) == 4224U * 512U);
+        fclose(sfp);
+
+        const char *sdata = (const char *)(simg + 67U * 512U);
+        size_t slen = (4224U - 67U) * 512U;
+        bool has_grub_fix = false, has_ttyama0 = false;
+        for (size_t i = 0U; i + 40U < slen; i++) {
+            if (!has_grub_fix && memcmp(sdata + i, "henge-opensuse-grub-fix", 23U) == 0) has_grub_fix = true;
+            if (!has_ttyama0 && memcmp(sdata + i, "console=tty0 console=ttyAMA0,115200", 35U) == 0) has_ttyama0 = true;
+        }
+        HENGE_CHECK(has_grub_fix && has_ttyama0);
+        free(simg);
+        remove(suse_seed);
     }
 }
 

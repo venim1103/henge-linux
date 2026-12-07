@@ -438,6 +438,9 @@ struct HengeLinuxApp: App {
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 jitClient.refreshFileStatus()
                 memoryRefreshTick &+= 1
+                if !isRunning {
+                    Task { await jitClient.probeIfDebuggerAttached() }
+                }
                 guard isRunning, autoSyncClipboard else { return }
                 let pb = UIPasteboard.general
                 guard pb.changeCount != lastPasteboardChangeCount, pb.hasStrings else {
@@ -475,6 +478,9 @@ struct HengeLinuxApp: App {
                 HengeVMBridge.shared.setTargetRefreshHz(UInt32(max(30, vm.refreshRateHz ?? 60)))
                 if ramInputText.isEmpty {
                     ramInputText = "\(effectiveRamMiB)"
+                }
+                if !isRunning {
+                    Task { await jitClient.probeIfDebuggerAttached() }
                 }
             }
             .onChange(of: vmStore.selectedMachineID) { _, _ in
@@ -591,6 +597,9 @@ struct HengeLinuxApp: App {
     }
 
     private func startSelectedMachine() {
+        guard !isPreparingDisk, jitClient.state != .requestingExtension, !isRunning else {
+            return
+        }
         Task {
             var activeVM = vmStore.selectedMachine
             activeVM.ramMiB = Int(effectiveRamMiB)
@@ -601,6 +610,17 @@ struct HengeLinuxApp: App {
             let codeURL = vmStore.resolvedCodeFirmwareURL(for: activeVM)
             let varsURL = vmStore.resolvedVarsFirmwareURL(for: activeVM)
             let secondaryURL = vmStore.resolvedSecondaryMediaURL(for: activeVM)
+
+            // Bless the JIT pool BEFORE slow .qcow2/.hvsparse unpacking so an active
+            // StikDebug attach window never expires while the disk unpacks.
+            await jitClient.prepareSession()
+            if HengeVMBridge.shared.isEngineLinked,
+               case .fallbackUntethered(let reason) = jitClient.state {
+                bootWarning = reason
+                bootErrorAlert = reason
+                isRunning = false
+                return
+            }
 
             isPreparingDisk = true
             let minDiskBytes = UInt64(activeVM.targetDiskSizeGiB ?? 0) << 30
@@ -628,15 +648,6 @@ struct HengeLinuxApp: App {
             if case .failure(let err) = diskReady {
                 bootWarning = err.localizedDescription
                 bootErrorAlert = err.localizedDescription
-                isRunning = false
-                return
-            }
-
-            await jitClient.prepareSession()
-            if HengeVMBridge.shared.isEngineLinked,
-               case .fallbackUntethered(let reason) = jitClient.state {
-                bootWarning = reason
-                bootErrorAlert = reason
                 isRunning = false
                 return
             }
