@@ -112,6 +112,7 @@ struct HengeLinuxApp: App {
     @State private var gpuRecoveryVMID: String? = nil
     @State private var expandDiskGiB: Int = 16
     @State private var fileImportMode: FileImportMode = .pairingPlist
+    @State private var isStartingMachine: Bool = false
     @State private var bootWarning: String?
     @State private var bootErrorAlert: String?
     @State private var posture: DevicePosture = .singleScreen
@@ -597,10 +598,12 @@ struct HengeLinuxApp: App {
     }
 
     private func startSelectedMachine() {
-        guard !isPreparingDisk, jitClient.state != .requestingExtension, !isRunning else {
+        guard !isStartingMachine, !isPreparingDisk, !isRunning else {
             return
         }
+        isStartingMachine = true
         Task {
+            defer { isStartingMachine = false }
             var activeVM = vmStore.selectedMachine
             activeVM.ramMiB = Int(effectiveRamMiB)
             activeVM.gpuBackend = Int(jitClient.gpuBackend.modeCode)
@@ -827,8 +830,10 @@ struct HengeLinuxApp: App {
                             startSelectedMachine()
                         } label: {
                             Label(
-                                isPreparingDisk ? "Unpacking Disk Image..." : "Boot \(activeVM.name)",
-                                systemImage: isPreparingDisk ? "hourglass" : "play.fill"
+                                isPreparingDisk
+                                    ? "Unpacking Disk Image..."
+                                    : (isStartingMachine ? "Preparing JIT..." : "Boot \(activeVM.name)"),
+                                systemImage: (isPreparingDisk || isStartingMachine) ? "hourglass" : "play.fill"
                             )
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -836,7 +841,7 @@ struct HengeLinuxApp: App {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .disabled(isPreparingDisk || jitClient.state == .requestingExtension)
+                        .disabled(isStartingMachine || isPreparingDisk)
                     }
                     .padding(.vertical, 6)
                 } header: {
