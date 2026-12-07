@@ -349,14 +349,43 @@ MinimumVT=2
 ServerArguments=-nolisten tcp vt2
 EOF
 
-$SUDO install -d "$MNT_DIR/etc/modules-load.d"
+$SUDO install -d "$MNT_DIR/etc/modules-load.d" "$MNT_DIR/etc/polkit-1/rules.d" "$MNT_DIR/etc/xdg/lxqt"
 printf 'uinput\n' | $SUDO tee "$MNT_DIR/etc/modules-load.d/uinput.conf" >/dev/null
+
+$SUDO tee "$MNT_DIR/etc/xdg/lxqt/session.conf" >/dev/null <<'EOF'
+[General]
+window_manager=openbox
+compositor=labwc
+EOF
+
+$SUDO tee "$MNT_DIR/etc/polkit-1/rules.d/49-henge-power.rules" >/dev/null <<'EOF'
+// Allow local desktop sessions and wheel/sudo users to power off/reboot/suspend this VM
+// even when ttyAMA0 serial console root session is concurrently active.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.power-off" ||
+         action.id == "org.freedesktop.login1.power-off-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.power-off-ignore-inhibit" ||
+         action.id == "org.freedesktop.login1.reboot" ||
+         action.id == "org.freedesktop.login1.reboot-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.reboot-ignore-inhibit" ||
+         action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.suspend-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.hibernate" ||
+         action.id == "org.freedesktop.login1.hibernate-multiple-sessions") &&
+        ((subject.local && subject.active) ||
+         subject.isInGroup("wheel") ||
+         subject.isInGroup("sudo"))) {
+        return polkit.Result.YES;
+    }
+});
+EOF
+$SUDO chmod 0644 "$MNT_DIR/etc/polkit-1/rules.d/49-henge-power.rules"
 
 $SUDO tee "$MNT_DIR/usr/local/bin/henge-install-desktop" >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-echo "[henge-linux] Installing LXQt desktop, SDDM, and Xorg fbdev/libinput drivers for /dev/fb0..."
-pacman -Sy --needed --noconfirm lxqt sddm xorg-server xorg-xinit xf86-video-fbdev xf86-input-libinput ttf-dejavu
+echo "[henge-linux] Installing LXQt desktop, SDDM, Polkit, and Xorg fbdev/libinput drivers..."
+pacman -Sy --needed --noconfirm lxqt openbox sddm xorg-server xorg-xinit xf86-video-fbdev xf86-input-libinput ttf-dejavu polkit lxqt-policykit
 if ! id -u arch >/dev/null 2>&1; then
     useradd -m -G wheel,video,input,audio -s /bin/bash arch
     echo "arch:arch" | chpasswd
@@ -368,7 +397,8 @@ printf 'exec startlxqt\n' > /home/arch/.xinitrc
 chown arch:arch /home/arch/.xinitrc
 modprobe uinput || true
 systemctl set-default graphical.target
-systemctl enable --now sddm
+systemctl enable --now polkit || true
+systemctl enable --force --now sddm
 sleep 1
 chvt 2 || true
 echo "[henge-linux] SDDM autologin started on VT2 (user: arch). Press Ctrl+Alt+F1 to return to VT1."

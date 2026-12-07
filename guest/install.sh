@@ -94,8 +94,19 @@ detect_distro() {
     fi
 }
 
+detect_elev_cmd() {
+    if command -v sudo >/dev/null 2>&1; then
+        printf 'sudo'
+    elif command -v doas >/dev/null 2>&1 || [ "${1:-}" = "alpine" ]; then
+        printf 'doas'
+    else
+        printf 'sudo'
+    fi
+}
+
 INIT_SYS="$(detect_init_system)"
 DISTRO_ID="$(detect_distro)"
+ELEV_CMD="$(detect_elev_cmd "$DISTRO_ID")"
 HAS_DRM=0
 if [ -e /dev/dri/card0 ]; then
     HAS_DRM=1
@@ -107,12 +118,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
     printf '  PREFIX       = %s\n' "$PREFIX"
     printf '  DISTRO       = %s\n' "$DISTRO_ID"
     printf '  INIT_SYSTEM  = %s\n' "$INIT_SYS"
+    printf '  ELEV_CMD     = %s\n' "$ELEV_CMD"
     printf '  DRM_CARD0    = %s\n' "$HAS_DRM"
     exit 0
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
-    printf '[henge-install] Please run as root (e.g. sudo sh).\n' >&2
+    printf '[henge-install] Please run as root (e.g. %s sh).\n' "$ELEV_CMD" >&2
     exit 1
 fi
 
@@ -369,16 +381,17 @@ EOF
 fi
 
 # 7. Upgrade invoking user's shell from dash/sh to /bin/bash when available (fixes arrow keys & history)
-if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && [ -x /bin/bash ]; then
-    CURR_SHELL="$(awk -F: -v u="$SUDO_USER" '$1 == u { print $7; exit }' /etc/passwd 2>/dev/null || true)"
+INVOKING_USER="${SUDO_USER:-${DOAS_USER:-}}"
+if [ -n "$INVOKING_USER" ] && [ "$INVOKING_USER" != "root" ] && [ -x /bin/bash ]; then
+    CURR_SHELL="$(awk -F: -v u="$INVOKING_USER" '$1 == u { print $7; exit }' /etc/passwd 2>/dev/null || true)"
     case "$CURR_SHELL" in
         /bin/sh|/bin/dash|/usr/bin/dash|"")
             if command -v chsh >/dev/null 2>&1; then
-                chsh -s /bin/bash "$SUDO_USER" >/dev/null 2>&1 || true
+                chsh -s /bin/bash "$INVOKING_USER" >/dev/null 2>&1 || true
             elif command -v usermod >/dev/null 2>&1; then
-                usermod -s /bin/bash "$SUDO_USER" >/dev/null 2>&1 || true
+                usermod -s /bin/bash "$INVOKING_USER" >/dev/null 2>&1 || true
             fi
-            printf '[henge-install] Switched login shell for %s to /bin/bash.\n' "$SUDO_USER"
+            printf '[henge-install] Switched login shell for %s to /bin/bash.\n' "$INVOKING_USER"
             ;;
     esac
 fi
@@ -402,17 +415,27 @@ if [ "$DISTRO_ID" = "ubuntu" ] && [ "$SKIP_NETWORK" -eq 0 ] && command -v apt-ge
     fi
 fi
 
-# 9. Install distro-aware henge-install-desktop helper (Wayland GLES2 labwc + LXQt or X11)
+# 9. Install distro-aware henge-install-desktop helper (Wayland GLES2/pixman labwc + LXQt or X11)
 cat <<'EOF' > "$BIN_DIR/henge-install-desktop"
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Install lightweight LXQt + labwc (Wayland GLES2 for VirGL 3D) and Openbox/Xorg + SDDM
-# across all supported ARM64 Linux distros.
-# Usage: sudo henge-install-desktop [--wayland|--x11]
+# Install lightweight LXQt + labwc (Wayland) and Openbox/Xorg + SDDM
+# across all supported ARM64 Linux distros with distro-appropriate defaults.
+# Usage: henge-install-desktop [--wayland|--x11]
 set -eu
 
+DISTRO="unknown"
+if [ -r /etc/os-release ]; then
+    DISTRO="$(awk -F= '/^ID=/{gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release 2>/dev/null || printf 'unknown')"
+fi
+
+ELEV_CMD="sudo"
+if ! command -v sudo >/dev/null 2>&1 && { command -v doas >/dev/null 2>&1 || [ "$DISTRO" = "alpine" ]; }; then
+    ELEV_CMD="doas"
+fi
+
 if [ "$(id -u)" -ne 0 ]; then
-    printf 'Run with sudo: sudo henge-install-desktop [--wayland|--x11]\n' >&2
+    printf 'Run as root: %s henge-install-desktop [--wayland|--x11]\n' "$ELEV_CMD" >&2
     exit 1
 fi
 
@@ -422,7 +445,7 @@ while [ "$#" -gt 0 ]; do
         --wayland) SESSION_PREF="wayland" ;;
         --x11)     SESSION_PREF="x11" ;;
         -h|--help)
-            printf 'Usage: sudo henge-install-desktop [--wayland|--x11]\n'
+            printf 'Usage: %s henge-install-desktop [--wayland|--x11]\n' "$ELEV_CMD"
             exit 0
             ;;
         *)
@@ -433,23 +456,48 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 
+APT_UPDATED=0
 if [ "$SESSION_PREF" = "auto" ]; then
-    if [ -e /dev/dri/renderD128 ]; then
-        SESSION_PREF="wayland"
-    else
+    if [ ! -e /dev/dri/card0 ]; then
+        # 2D UEFI GOP (/dev/fb0 only): wlroots/labwc requires DRM KMS, so default to X11
         SESSION_PREF="x11"
+    else
+        case "$DISTRO" in
+            alpine|arch|fedora|opensuse*|void)
+                SESSION_PREF="wayland"
+                ;;
+            debian|ubuntu)
+                if command -v apt-get >/dev/null 2>&1 && command -v apt-cache >/dev/null 2>&1; then
+                    export DEBIAN_FRONTEND=noninteractive
+                    apt-get update
+                    APT_UPDATED=1
+                    if apt-cache show lxqt-wayland-session >/dev/null 2>&1; then
+                        SESSION_PREF="wayland"
+                    else
+                        SESSION_PREF="x11"
+                    fi
+                else
+                    SESSION_PREF="x11"
+                fi
+                ;;
+            *)
+                if [ -e /dev/dri/renderD128 ]; then
+                    SESSION_PREF="wayland"
+                else
+                    SESSION_PREF="x11"
+                fi
+                ;;
+        esac
     fi
 fi
 
-DISTRO="unknown"
-if [ -r /etc/os-release ]; then
-    DISTRO="$(awk -F= '/^ID=/{gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release 2>/dev/null || printf 'unknown')"
-fi
 printf '[henge-desktop] Detected distro: %s (session=%s)\n' "$DISTRO" "$SESSION_PREF"
 
 if command -v apt-get >/dev/null 2>&1; then
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update
+    if [ "$APT_UPDATED" -eq 0 ]; then
+        apt-get update
+    fi
     apt-get install -y --no-install-recommends \
         lxqt-core openbox sddm xorg xserver-xorg-video-fbdev qterminal pcmanfm-qt \
         lxqt-themes breeze-icon-theme hicolor-icon-theme fonts-dejavu-core \
@@ -459,7 +507,10 @@ if command -v apt-get >/dev/null 2>&1; then
         apt-get install -y --no-install-recommends "$opt_pkg" 2>/dev/null || true
     done
     if [ "$SESSION_PREF" = "wayland" ]; then
-        apt-get install -y --no-install-recommends lxqt-wayland-session labwc xwayland wayland-protocols 2>/dev/null || true
+        if ! apt-get install -y --no-install-recommends lxqt-wayland-session labwc xwayland wayland-protocols 2>/dev/null; then
+            printf '[henge-desktop] lxqt-wayland-session unavailable on %s; keeping X11 LXQt session.\n' "$DISTRO"
+            SESSION_PREF="x11"
+        fi
     fi
     if [ "$DISTRO" = "ubuntu" ]; then
         if apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" 2>/dev/null; then
@@ -507,39 +558,89 @@ elif command -v zypper >/dev/null 2>&1; then
     systemctl enable --force sddm >/dev/null 2>&1 || true
     systemctl enable polkit >/dev/null 2>&1 || true
 elif command -v apk >/dev/null 2>&1; then
+    if [ -f /etc/apk/repositories ] && ! grep -Eq '^[[:space:]]*[^#].*/community([[:space:]]|$)' /etc/apk/repositories 2>/dev/null; then
+        sed -i -E 's|^[[:space:]]*#[[:space:]]*(https?://.*/community)|\1|' /etc/apk/repositories 2>/dev/null || true
+    fi
     apk update
     apk add xorg-server xf86-video-fbdev xf86-input-libinput eudev \
         mesa-dri-gallium mesa-egl mesa-gles \
-        lxqt-desktop openbox qterminal pcmanfm-qt sddm dbus-x11 font-dejavu
+        lxqt-desktop openbox qterminal pcmanfm-qt sddm dbus dbus-x11 \
+        elogind polkit-elogind lxqt-policykit font-dejavu
+    apk add breeze-icons 2>/dev/null || true
     apk add mesa-vulkan-virtio vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
-        apk add labwc seatd xwayland 2>/dev/null || true
-        rc-update add seatd default >/dev/null 2>&1 || true
+        apk add labwc xwayland 2>/dev/null || true
+        apk add lxqt-wayland-session 2>/dev/null || true
     fi
     setup-devd udev >/dev/null 2>&1 || true
     rc-update add dbus default >/dev/null 2>&1 || true
+    rc-update add elogind default >/dev/null 2>&1 || true
+    rc-update add polkit default >/dev/null 2>&1 || true
     rc-update add sddm default >/dev/null 2>&1 || true
 elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed \
-        xorg-server xf86-video-fbdev mesa mesa-utils \
-        lxqt openbox sddm qterminal pcmanfm-qt breeze-icons
+        xorg-server xf86-video-fbdev xf86-input-libinput mesa mesa-utils \
+        lxqt openbox sddm qterminal pcmanfm-qt breeze-icons ttf-dejavu \
+        polkit lxqt-policykit
     pacman -S --noconfirm --needed vulkan-virtio vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
         pacman -S --noconfirm --needed labwc lxqt-wayland-session xorg-xwayland 2>/dev/null || true
     fi
     systemctl set-default graphical.target >/dev/null 2>&1 || true
-    systemctl enable sddm >/dev/null 2>&1 || true
+    systemctl enable --force sddm >/dev/null 2>&1 || true
+    systemctl enable polkit >/dev/null 2>&1 || true
 elif command -v xbps-install >/dev/null 2>&1; then
-    xbps-install -Sy xorg-minimal xf86-video-fbdev mesa-dri lxqt openbox sddm qterminal pcmanfm-qt dbus
+    xbps-install -Sy xorg-minimal xf86-video-fbdev xf86-input-libinput mesa-dri \
+        lxqt openbox sddm qterminal pcmanfm-qt dbus polkit lxqt-policykit dejavu-fonts-ttf
     xbps-install -y mesa-vulkan-virtio vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
         xbps-install -y labwc xorg-server-xwayland 2>/dev/null || true
+        xbps-install -y lxqt-wayland-session 2>/dev/null || true
     fi
     ln -sf /etc/sv/dbus /var/service/dbus 2>/dev/null || true
+    ln -sf /etc/sv/polkitd /var/service/polkitd 2>/dev/null || true
     ln -sf /etc/sv/sddm /var/service/sddm 2>/dev/null || true
 else
     printf '[henge-desktop] Unsupported package manager on %s.\n' "$DISTRO" >&2
     exit 1
+fi
+
+# On distros where labwc is installed without upstream lxqt-wayland-session (e.g. Alpine 3.23),
+# install a clean LXQt+labwc Wayland session entry using labwc -S so logout/poweroff exits cleanly.
+if [ "$SESSION_PREF" = "wayland" ] && command -v labwc >/dev/null 2>&1; then
+    HAS_LXQT_WL=0
+    for s in /usr/share/wayland-sessions/*lxqt*.desktop; do
+        if [ -f "$s" ]; then
+            HAS_LXQT_WL=1
+            break
+        fi
+    done
+    if [ "$HAS_LXQT_WL" -eq 0 ]; then
+        cat <<'LWEOF' > /usr/local/bin/henge-startlxqt-wayland
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Start LXQt inside labwc on distros without the lxqt-wayland-session package.
+if [ -r /etc/profile.d/henge-gpu.sh ]; then
+    . /etc/profile.d/henge-gpu.sh
+fi
+export XDG_CURRENT_DESKTOP="LXQt:labwc:wlroots"
+export XDG_SESSION_TYPE="wayland"
+export QT_QPA_PLATFORM="wayland;xcb"
+exec labwc -S "lxqt-session"
+LWEOF
+        chmod 0755 /usr/local/bin/henge-startlxqt-wayland
+        mkdir -p /usr/share/wayland-sessions
+        cat <<'DWEOF' > /usr/share/wayland-sessions/lxqt-wayland.desktop
+[Desktop Entry]
+Type=Application
+Name=LXQt (Wayland)
+Comment=LXQt Desktop on labwc Wayland Compositor
+Exec=/usr/local/bin/henge-startlxqt-wayland
+TryExec=labwc
+DesktopNames=LXQt;labwc;wlroots
+DWEOF
+        printf '[henge-desktop] Installed fallback /usr/share/wayland-sessions/lxqt-wayland.desktop (labwc).\n'
+    fi
 fi
 
 cat <<'ZEOF' > /usr/local/bin/henge-gl-zink
@@ -552,6 +653,116 @@ export MESA_LOADER_DRIVER_OVERRIDE=zink
 exec "$@"
 ZEOF
 chmod 0755 /usr/local/bin/henge-gl-zink
+
+# Pre-seed LXQt window manager (X11: openbox) and Wayland compositor (labwc) so first login
+# opens the full desktop directly instead of blocking on the LXQt Session Settings dialog.
+seed_lxqt_session_conf() {
+    conf_path="$1"
+    is_user_file="$2"
+    conf_dir="$(dirname "$conf_path")"
+    mkdir -p "$conf_dir"
+    if [ ! -s "$conf_path" ]; then
+        if [ "$is_user_file" = "1" ]; then
+            cat <<'SXEOF' > "$conf_path"
+[General]
+__userfile__=true
+window_manager=openbox
+compositor=labwc
+SXEOF
+        else
+            cat <<'SXEOF' > "$conf_path"
+[General]
+window_manager=openbox
+compositor=labwc
+SXEOF
+        fi
+        return 0
+    fi
+    tmp_conf="${conf_path}.henge.$$"
+    awk '
+        BEGIN { in_gen = 0; seen_gen = 0; has_wm = 0; has_comp = 0 }
+        /^\[General\][[:space:]]*$/ {
+            in_gen = 1; seen_gen = 1; print; next
+        }
+        /^\[.*\]/ {
+            if (in_gen) {
+                if (!has_wm) print "window_manager=openbox"
+                if (!has_comp) print "compositor=labwc"
+                in_gen = 0
+            }
+            print; next
+        }
+        in_gen && /^window_manager=/ {
+            if ($0 ~ /^window_manager=[[:space:]]*$/) {
+                print "window_manager=openbox"
+            } else {
+                print
+            }
+            has_wm = 1; next
+        }
+        in_gen && /^compositor=/ {
+            if ($0 ~ /^compositor=[[:space:]]*$/) {
+                print "compositor=labwc"
+            } else {
+                print
+            }
+            has_comp = 1; next
+        }
+        { print }
+        END {
+            if (!seen_gen) {
+                print "[General]"
+                print "window_manager=openbox"
+                print "compositor=labwc"
+            } else if (in_gen) {
+                if (!has_wm) print "window_manager=openbox"
+                if (!has_comp) print "compositor=labwc"
+            }
+        }
+    ' "$conf_path" > "$tmp_conf" 2>/dev/null || true
+    if [ -s "$tmp_conf" ]; then
+        mv -f "$tmp_conf" "$conf_path"
+    else
+        rm -f "$tmp_conf"
+    fi
+}
+
+seed_lxqt_session_conf /etc/xdg/lxqt/session.conf 0
+seed_lxqt_session_conf /etc/skel/.config/lxqt/session.conf 1
+if [ -r /etc/passwd ]; then
+    awk -F: '$3 >= 1000 && $3 < 65000 && $6 ~ /^\/home\// { print $1 ":" $3 ":" $4 ":" $6 }' /etc/passwd | \
+    while IFS=: read -r uname uid gid uhome; do
+        [ -d "$uhome" ] || continue
+        seed_lxqt_session_conf "$uhome/.config/lxqt/session.conf" 1
+        chown -R "${uid}:${gid}" "$uhome/.config/lxqt" 2>/dev/null || true
+    done
+fi
+
+# Allow active local desktop sessions (and wheel/sudo users) to power off, reboot, or suspend
+# even when a serial console session (e.g. ttyAMA0 root on Arch) is concurrently logged in.
+mkdir -p /etc/polkit-1/rules.d
+cat <<'PKEOF' > /etc/polkit-1/rules.d/49-henge-power.rules
+// Allow local desktop sessions and admin groups to power off/reboot/suspend this VM
+// even when another session (such as ttyAMA0 serial console) is concurrently active.
+polkit.addRule(function(action, subject) {
+    if ((action.id == "org.freedesktop.login1.power-off" ||
+         action.id == "org.freedesktop.login1.power-off-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.power-off-ignore-inhibit" ||
+         action.id == "org.freedesktop.login1.reboot" ||
+         action.id == "org.freedesktop.login1.reboot-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.reboot-ignore-inhibit" ||
+         action.id == "org.freedesktop.login1.suspend" ||
+         action.id == "org.freedesktop.login1.suspend-multiple-sessions" ||
+         action.id == "org.freedesktop.login1.hibernate" ||
+         action.id == "org.freedesktop.login1.hibernate-multiple-sessions") &&
+        ((subject.local && subject.active) ||
+         subject.isInGroup("wheel") ||
+         subject.isInGroup("sudo"))) {
+        return polkit.Result.YES;
+    }
+});
+PKEOF
+chmod 0644 /etc/polkit-1/rules.d/49-henge-power.rules
 
 # Provide a default desktop wallpaper/background when minimal images ship none (avoids solid black desktop)
 if [ ! -s /etc/xdg/pcmanfm-qt/lxqt/settings.conf ]; then
@@ -585,7 +796,7 @@ WEOF
     fi
 fi
 
-# Seed SDDM default session to LXQt so bare labwc.desktop (alphabetically first) is never preselected
+# Seed SDDM default session to LXQt (Wayland or X11) so bare labwc.desktop is never preselected
 DEFAULT_SESSION=""
 if [ "$SESSION_PREF" = "wayland" ]; then
     for s in /usr/share/wayland-sessions/lxqt-wayland.desktop /usr/share/wayland-sessions/*lxqt*.desktop; do
@@ -605,14 +816,24 @@ if [ -z "$DEFAULT_SESSION" ]; then
 fi
 if [ -n "$DEFAULT_SESSION" ]; then
     mkdir -p /var/lib/sddm
-    if [ ! -s /var/lib/sddm/state.conf ] || grep -q 'labwc\.desktop' /var/lib/sddm/state.conf 2>/dev/null; then
-        cat <<SEOF > /var/lib/sddm/state.conf
-[Last]
-Session=${DEFAULT_SESSION}
-SEOF
-        chown sddm:sddm /var/lib/sddm /var/lib/sddm/state.conf 2>/dev/null || true
-        printf '[henge-desktop] Default SDDM session set to %s.\n' "$DEFAULT_SESSION"
+    LAST_USER=""
+    if [ -r /var/lib/sddm/state.conf ]; then
+        LAST_USER="$(awk -F= '/^User=/{print $2; exit}' /var/lib/sddm/state.conf 2>/dev/null || true)"
     fi
+    {
+        printf '[Last]\n'
+        printf 'Session=%s\n' "$DEFAULT_SESSION"
+        if [ -n "$LAST_USER" ]; then
+            printf 'User=%s\n' "$LAST_USER"
+        fi
+    } > /var/lib/sddm/state.conf
+    chown sddm:sddm /var/lib/sddm /var/lib/sddm/state.conf 2>/dev/null || true
+    # Keep prebuilt Arch /etc/sddm.conf.d/hengelinux.conf aligned with chosen session
+    if [ -f /etc/sddm.conf.d/hengelinux.conf ]; then
+        SESSION_BASENAME="$(basename "$DEFAULT_SESSION" .desktop)"
+        sed -i -E "s|^Session=.*|Session=${SESSION_BASENAME}|" /etc/sddm.conf.d/hengelinux.conf 2>/dev/null || true
+    fi
+    printf '[henge-desktop] Default SDDM session set to %s.\n' "$DEFAULT_SESSION"
 fi
 
 if [ -x /usr/local/sbin/henge-xorg-autodetect ]; then
@@ -662,7 +883,7 @@ UEOF
     fi
 fi
 
-printf '[henge-desktop] Desktop installed (%s)! Reboot now with: sudo reboot\n' "$SESSION_PREF"
+printf '[henge-desktop] Desktop installed (%s)! Reboot now with: %s reboot\n' "$SESSION_PREF" "$ELEV_CMD"
 EOF
 chmod 0755 "$BIN_DIR/henge-install-desktop"
 
@@ -703,12 +924,34 @@ for d in /sys/class/drm/card[0-9]*; do
     done
 done
 
-if [ -e /dev/dri/renderD128 ]; then
+write_wlr_env() {
+    wlr_ren="$1"
+    wlr_dev="$2"
     cat <<PEOF > /etc/profile.d/henge-gpu.sh
-export WLR_RENDERER=gles2
+export WLR_RENDERER=${wlr_ren}
 export WLR_NO_HARDWARE_CURSORS=0
-${VIRTIO_CARD:+export WLR_DRM_DEVICES="$VIRTIO_CARD"}
+${wlr_dev:+export WLR_DRM_DEVICES="$wlr_dev"}
 PEOF
+    if [ -d /etc/xdg ]; then
+        mkdir -p /etc/xdg/labwc
+        cat <<LEOF > /etc/xdg/labwc/environment
+WLR_RENDERER=${wlr_ren}
+WLR_NO_HARDWARE_CURSORS=0
+${wlr_dev:+WLR_DRM_DEVICES=$wlr_dev}
+LEOF
+    fi
+    if [ -d /etc/systemd ] || [ -d /etc/environment.d ]; then
+        mkdir -p /etc/environment.d
+        cat <<EEOF > /etc/environment.d/90-henge-gpu.conf
+WLR_RENDERER=${wlr_ren}
+WLR_NO_HARDWARE_CURSORS=0
+${wlr_dev:+WLR_DRM_DEVICES=$wlr_dev}
+EEOF
+    fi
+}
+
+if [ -e /dev/dri/renderD128 ]; then
+    write_wlr_env "gles2" "$VIRTIO_CARD"
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
@@ -736,11 +979,7 @@ XEOF
         fi
     fi
 elif [ -n "$VIRTIO_CARD" ]; then
-    cat <<PEOF > /etc/profile.d/henge-gpu.sh
-export WLR_RENDERER=pixman
-export WLR_NO_HARDWARE_CURSORS=0
-export WLR_DRM_DEVICES="${VIRTIO_CARD}"
-PEOF
+    write_wlr_env "pixman" "$VIRTIO_CARD"
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
@@ -758,10 +997,7 @@ EndSection
 XEOF
     fi
 elif [ -e /dev/dri/card0 ]; then
-    cat <<'PEOF' > /etc/profile.d/henge-gpu.sh
-export WLR_RENDERER=pixman
-export WLR_NO_HARDWARE_CURSORS=0
-PEOF
+    write_wlr_env "pixman" ""
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
@@ -774,7 +1010,7 @@ EndSection
 XEOF
     fi
 elif [ -e /dev/fb0 ]; then
-    rm -f /etc/profile.d/henge-gpu.sh
+    rm -f /etc/profile.d/henge-gpu.sh /etc/xdg/labwc/environment /etc/environment.d/90-henge-gpu.conf
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/20-henge-kms.conf
@@ -986,6 +1222,6 @@ case "$(tty </dev/tty 2>/dev/null || true)" in
 esac
 printf '[henge-install] Installed henge-resize and /etc/profile.d/henge-serial-term.sh (ttyAMA0 xterm-256color).\n'
 
-printf '[henge-install] Done (distro=%s, init=%s). Install LXQt anytime with: sudo henge-install-desktop\n' "$DISTRO_ID" "$INIT_SYS"
+printf '[henge-install] Done (distro=%s, init=%s). Install LXQt anytime with: %s henge-install-desktop\n' "$DISTRO_ID" "$INIT_SYS" "$ELEV_CMD"
 printf '  Mount iOS Shared folder anytime with:\n'
 printf '  rclone mount :webdav: /mnt/ios-share --webdav-url http://%s/ --webdav-vendor other --daemon\n' "$GATEWAY"
