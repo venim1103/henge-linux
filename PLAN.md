@@ -42,7 +42,7 @@ henge-linux/
 ├── tools/
 │   └── hvsparse.c                  # Upstream-compatible "HVSPARSE" streaming [offset, len] extent packer/unpacker
 ├── ios/                            # XcodeGen iOS 18.0–27+ SwiftUI app + embedded JIT helper extension (links libhengelinux.a + ANGLE/epoxy/virglrenderer + MoltenVK/KosmicKrisp)
-│   ├── project.yml                 # Generates HengeLinux.xcodeproj (v0.4.1, iOS 18.0+, multi-scene External Display, indirect input, 3D GPU static libs + MoltenVK + KosmicKrisp)
+│   ├── project.yml                 # Generates HengeLinux.xcodeproj (v0.4.2, iOS 18.0+, multi-scene External Display, indirect input, 3D GPU static libs + MoltenVK + KosmicKrisp)
 │   ├── HengeLinux.entitlements     # increased-memory-limit, extended-virtual-addressing & group.io.hengelinux.shared
 │   ├── Resources/
 │   │   └── henge-jit.js            # StikDebug / LLDB GDB RSP brk #0x69 / #0xf00d TXM page-blessing script (CI also stages static aarch64 henge-guest-agent)
@@ -91,7 +91,7 @@ henge-linux/
 │   ├── HengeLinux v3.0 GPU Architecture.pdf # Phase 7 / v0.3.0 GPU architecture blueprint
 │   ├── VULKAN_GPU_ARCHITECTURE.md  # Phase 8 / v0.4.0–v0.5.0 Vulkan 1.3/1.4, Compute & Higher OpenGL (Venus + MoltenVK/KosmicKrisp + Zink) blueprint
 │   ├── RESEARCH.md                 # Deep technical review of WindowsiOS and 6 Linux-on-iOS architectures
-│   └── SETUP.md                    # Step-by-step v0.4.1 SideStore/AltStore, StikDebug, Hybrid 3D / KosmicKrisp Vulkan 1.4 / Zink, multi-distro & troubleshooting guide
+│   └── SETUP.md                    # Step-by-step v0.4.2 SideStore/AltStore, StikDebug, Hybrid 3D / KosmicKrisp Vulkan 1.4 / Zink, multi-distro & troubleshooting guide
 └── .github/workflows/
     ├── ci.yml                      # Linux unit tests (zstd+musl), static aarch64 guest agent build, macOS iOS 18.0 .ipa build & Nightly release
     ├── prebuilt-guest-image.yml    # Parameterized ubuntu-24.04-arm guest builder (arch/debian/alpine/void) publishing to Nightly (latest-ipa)

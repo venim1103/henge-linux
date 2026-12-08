@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Version tag to publish as a GitHub Pre-Release (e.g. v0.4.1)'
+        description: 'Version tag to publish as a GitHub Pre-Release (e.g. v0.4.2)'
         required: true
-        default: 'v0.4.1'
+        default: 'v0.4.2'
         type: string
 
 concurrency:
@@ -274,14 +274,13 @@ jobs:
           Built from commit \`${SHORT_SHA}\` on ${BUILD_DATE}. Full-system ARM64 (\`aarch64\`) multi-distro Linux virtualization on non-jailbroken iOS 18.0 – iOS 27+ devices without \`Hypervisor.framework\`.
 
           ### Highlights
+          - **Multi-VM Stability, Double-Buffered 2D Metal KMS & Out-of-the-Box Multi-Distro Desktop Polish (\`v0.4.2\`):**
+            - **Deterministic Multi-VM Teardown & Non-Blocking Stop:** Added \`hv_virtio_blk_destroy()\` to cleanly signal and join all 4 \`virtio-blk\` worker threads on VM teardown (eliminating reused-heap mutex deadlocks, cross-distro \`CIDATA\` stalls, and \`0x8BADF00D\` watchdog kills across sequential VM runs), made \`cpu0_thread\` joinable in \`hv_winvm_stop()\`, moved VM stop/RAM release off the UI main thread (\`stopGuest(completion:)\`), and dispatched VirtIO-GPU scanout/resize calls onto a generation-guarded background queue.
+            - **Artifact-Free 2D VirtIO-GPU KMS & Full External Monitor Resolution:** Double-buffered 2D scanout and hardware cursor \`MTLTexture\` slots across both in-flight Metal command buffers (eliminating transient black tiles during Alpine/LXQt redraws), serialized live \`TRANSFER_TO_HOST_2D\` under \`hengelinux_render_lock()\`, coalesced presents per virtqueue batch, populated EDID 1.4 Standard Timing modes (\`720p\`–\`1920×1200\`) with automatic \`4K@120 Hz -> 60 Hz\` pixel-clock step-down, raised \`RESOURCE_ATTACH_BACKING\` to \`16,384\` entries, and defaulted **Alpine, Ubuntu 24.04/26.04, Debian, Fedora, and openSUSE** to **VirtIO-GPU 2D KMS** (with automatic UEFI GOP \`ramfb\` fallback on boot 1 and live \`modprobe virtio_gpu\` after Ubuntu setup).
+            - **Out-of-the-Box Multi-Distro Guest Setup & Desktop Polish:** Added smart per-distro Wayland/X11 LXQt defaults (Wayland on Alpine/Arch/Fedora/openSUSE, X11 with explicit \`lxqt-panel\`/\`lxqt-session\`/\`qterminal\` + \`xterm\` shim on Debian/Ubuntu), skipped the first-run LXQt Session Settings dialog, switched Arch installs to \`pacman -Syu\` with \`sudo\`, \`linux\`/\`linux\` non-root user + Polkit poweroff/reboot rules, added Alpine \`doas\` + \`CIDATA\` networking/curl fixes, fixed openSUSE GRUB serial console + \`CIDATA\` reboot, and added \`dsmode: local\`, \`optional: true\`, and post-setup \`cloud-init.disabled\` / \`systemd-networkd-wait-online.service\` masking.
+            - **\`ttyAMA0\` Terminal UX & First-Boot JIT Hardening:** Added a one-tap **\`Setup\`** button right after **\`Fit\`** on the \`ttyAMA0\` special-keys bar (auto-selecting \`doas\` on Alpine, root/\`sudo\` on Arch, and \`sudo\` elsewhere, with \`PgUp\`/\`PgDn\` moved to the end), made the top-right \`↑ NL\` scrollback pill jump to the top, added a bottom-right \`↓\` jump-to-bottom pill, fixed \`ttyAMA0\` backspace and Arch reboot UEFI input, and eliminated the first-boot JIT race.
           - **Metal 4 Mesa KosmicKrisp (\`26.3.1\`), Dual-ICD Vulkan Dispatcher & Mesa Zink (\`v0.4.1\`):**
-            - **Two-Stage iOS 26.0 Metal 4 \`KosmicKrisp.framework\`:** Cross-compiled Mesa \`26.3.1\` KosmicKrisp targeting \`arm64-apple-ios26.0\` (with iOS \`vm_map.h\`, \`os_proc_available_memory()\`, 4 KiB guest \`minMemoryMapAlignment = 4096\`, and strict \`nm -mu\` symbol auditing) and embedded alongside \`MoltenVK.framework v1.4.2\` via \`dlopen\`-only loading — preserving \`minos 18.0\` compatibility across iOS 18–27+.
-            - **Per-VM Dual-ICD Selector & Persistent Shader Cache:** Added **Vulkan Driver (Venus)** picker (\`Auto\` / \`MoltenVK (Metal 3)\` / \`KosmicKrisp (Metal 4 · iOS 26+)\`) that auto-selects KosmicKrisp on iOS 26+ Apple7+ GPUs and falls back seamlessly to MoltenVK on iOS 18–25, with \`Hybrid KK\` / \`Venus KK\` Live Performance HUD badges and a \`128 MiB\` persistent Mesa disk shader cache (\`Library/Caches/HengeShaders/kosmickrisp\`).
-            - **Verified on Physical iPhone 16 Pro (Apple A18 Pro, iOS 26+):**
-              - \`vulkaninfo --summary\` enumerates **\`Virtio-GPU Venus (Apple A18 Pro GPU)\`** (Vulkan \`1.4.307\`, \`minMemoryMapAlignment = 4096\`, \`nullDescriptor = true\`).
-              - \`llama-bench\` (\`ggml-vulkan\`, \`SmolLM2-135M Q4_K_M\`, \`-ngl 99 -fa 0 -t 2\`, \`512 MiB\` VRAM) unlocks integer dot-product kernels (\`int dot: 1\`) running out of the box at **\`3,215 tok/s\`** (\`pp128\`) and **\`185 tok/s\`** (\`tg64\`), or **\`3,716 tok/s\`** (\`pp128\`) and **\`299 tok/s\`** (\`tg64\`) with \`--no-host 1\` (**2.67× faster token generation** than MoltenVK \`112 tok/s\`).
-              - **Mesa Zink (\`henge-gl-zink\`):** Installed directly via \`guest/install.sh\` and verified in **Hybrid 3D** mode (\`zink Vulkan 1.4\` over KosmicKrisp, \`glxgears\` **51–60 FPS**; OpenGL 2.1 / GLES 2.0 cap while upstream KosmicKrisp lacks \`VK_EXT_custom_border_color\`, with default VirGL ANGLE Metal remaining the full ES 3.0 desktop path).
-              - \`vkcube\` renders at **51–56 FPS** and survives repeated App Switcher transitions with zero \`VK_ERROR_DEVICE_LOST\`; Venus-only (\`NO_VIRGL\`) mode skips VirGL 2D calls to eliminate \`attach_iov (rc=22)\` log noise.
+            - Embedded two-stage iOS 26.0 Metal 4 \`KosmicKrisp.framework\` alongside \`MoltenVK.framework v1.4.2\` (\`dlopen\`-only, preserving \`minos 18.0\`), per-VM **Vulkan Driver (Venus)** picker (\`Auto\` / \`MoltenVK\` / \`KosmicKrisp\`), \`128 MiB\` persistent Mesa disk shader cache, \`4 KiB\` guest alignment (\`llama-bench\` \`int dot: 1\` up to \`3,716 tok/s\` \`pp128\` / \`299 tok/s\` \`tg64\` on Apple A18 Pro), and \`henge-gl-zink\`.
           - **All \`v0.4.0\` & \`v0.3.1\` Capabilities Included:** VirtIO-GPU 1.2+ with zero-copy \`2 GiB\` PCIe BAR 2 SHM aperture & sparse hostmem table, in-process \`virglrenderer 1.2.0\` Venus + bundled \`MoltenVK.framework v1.4.2\`, \`willResignActive\` \`vkQueueSubmit*\` pause gate, \`VK_EXT_memory_budget\` Jetsam clamping, native guest OpenGL ES 3.0 + \`wgpu\` integer vertex support via ANGLE Metal, USB-C/HDMI External Display (up to \`4K UHD\`), OLED Screen Saver, \`GCKeyboard\`/\`GCMouse\`, \`AVAudioSession\`, and native VT100 \`ttyAMA0\` terminal.
 
           ### Quick Setup (iOS 18.0+)
