@@ -241,7 +241,7 @@ struct HengeLinuxApp: App {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("Create") {
                                 do {
-                                    let defaultGpu = ["debian", "alpine", "fedora", "opensuse"].contains(newVMDistroTag) ? 2 : 0
+                                    let defaultGpu = ["debian", "ubuntu", "alpine", "fedora", "opensuse"].contains(newVMDistroTag) ? 2 : 0
                                     let created = try vmStore.createMachine(
                                         name: newVMName,
                                         distroTag: newVMDistroTag,

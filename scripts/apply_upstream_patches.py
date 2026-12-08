@@ -207,6 +207,16 @@ static int serve_henge(Conn *c, Request *r) {
     uint64_t lastVgpuEpoch;
     uint64_t lastPresentNs;
     BOOL vgpuForceFullUpload;
+    id<MTLTexture> backTexture;
+    uint32_t backTexW;
+    uint32_t backTexH;
+    uint32_t texSlotIndex;
+    BOOL slotDirtyFull[2];
+    BOOL slotDirtyValid[2];
+    uint32_t slotDirtyX0[2];
+    uint32_t slotDirtyY0[2];
+    uint32_t slotDirtyX1[2];
+    uint32_t slotDirtyY1[2];
     id<MTLRenderPipelineState> srgbPipeline;
     BOOL srgbPipelineFailed;
     id<MTLTexture> ioSurfaceTexture;
@@ -219,6 +229,11 @@ static int serve_henge(Conn *c, Request *r) {
     uint32_t cursorTexW;
     uint32_t cursorTexH;
     uint64_t lastCursorTexGen;
+    id<MTLTexture> cursorTextureBack;
+    uint32_t cursorTexWBack;
+    uint32_t cursorTexHBack;
+    uint64_t lastCursorTexGenBack;
+    uint32_t activeCursorSlot;
     dispatch_queue_t presentQueue;
     _Atomic(int) tickInProgress;
     _Atomic(int) presentScheduled;
@@ -239,6 +254,8 @@ static int serve_henge(Conn *c, Request *r) {
         lock = OS_UNFAIR_LOCK_INIT;
         inFlightSem = dispatch_semaphore_create(2);
         vgpuForceFullUpload = YES;
+        slotDirtyFull[0] = YES;
+        slotDirtyFull[1] = YES;
         presentQueue = dispatch_queue_create("io.hengelinux.fb.present", DISPATCH_QUEUE_SERIAL);
         device = MTLCreateSystemDefaultDevice();""",
     )
@@ -254,11 +271,24 @@ static int serve_henge(Conn *c, Request *r) {
     hashParity = 0;
     lastVgpuEpoch = 0;
     vgpuForceFullUpload = YES;
+    backTexture = nil;
+    backTexW = 0u;
+    backTexH = 0u;
+    texSlotIndex = 0u;
+    slotDirtyFull[0] = YES;
+    slotDirtyFull[1] = YES;
+    slotDirtyValid[0] = NO;
+    slotDirtyValid[1] = NO;
     ioSurfaceTexture = nil;
     lastIoSurfaceID = 0u;
     ioTexW = 0u;
     ioTexH = 0u;
     lastCursorTexGen = 0;
+    cursorTextureBack = nil;
+    cursorTexWBack = 0u;
+    cursorTexHBack = 0u;
+    lastCursorTexGenBack = 0;
+    activeCursorSlot = 0u;
     lastDrawableSize = CGSizeZero;""",
     )
     patch_file(
@@ -648,22 +678,34 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             }
 
             if (vgpuMode) {
+                uint32_t curSlot = texSlotIndex & 1u;
+                id<MTLTexture> curSlotTex = (curSlot == 0u) ? texture : backTexture;
+                uint32_t curSlotW = (curSlot == 0u) ? texW : backTexW;
+                uint32_t curSlotH = (curSlot == 0u) ? texH : backTexH;
                 BOOL surfaceDirty = hasDirectMetalTex
                     ? NO
                     : (hasIoSurface
                         ? (!ioSurfaceTexture || curIoSurfaceID == 0u || lastIoSurfaceID != curIoSurfaceID ||
                            ioTexW != w || ioTexH != h)
-                        : (!texture || texW != w || texH != h || vgpuForceFullUpload));
+                        : (!curSlotTex || curSlotW != w || curSlotH != h ||
+                           vgpuForceFullUpload || slotDirtyFull[curSlot] || slotDirtyValid[curSlot]));
                 BOOL needsPresent = (vgpuSnap.epoch != lastVgpuEpoch) || sizeChanged || surfaceDirty;
                 if (!needsPresent) return;
             } else {
                 lastVgpuEpoch = 0ull;
                 vgpuForceFullUpload = YES;
+                slotDirtyFull[0] = YES;
+                slotDirtyFull[1] = YES;
+                slotDirtyValid[0] = NO;
+                slotDirtyValid[1] = NO;
                 parity = hashParity & 1u;
                 hashParity++;
                 hval = quick_frame_hash_parity(px, w, h, stride, parity);
                 uint64_t prevHash = parity ? lastHashOdd : lastHashEven;
-                if (hval == prevHash && !sizeChanged && texW == w && texH == h) return;
+                uint32_t prevSlot = (texSlotIndex ^ 1u) & 1u;
+                uint32_t prevW = (prevSlot == 0u) ? texW : backTexW;
+                uint32_t prevH = (prevSlot == 0u) ? texH : backTexH;
+                if (hval == prevHash && !sizeChanged && prevW == w && prevH == h) return;
             }
 
             /* Non-blocking GPU backpressure: cap in-flight command buffers at 2 so
@@ -727,54 +769,91 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
 
             if (!uploadTex) {
                 if (!px || stride < w * 4u) return;
-                BOOL recreatedTex = NO;
-                if (!texture || texW != w || texH != h) {
+                if (vgpuMode) {
+                    uint32_t dx = 0u, dy = 0u, dw = 0u, dh = 0u;
+                    int dfull = 0;
+                    int hasDirty = hv_fb_display_consume_vgpu_dirty(fb, &dx, &dy, &dw, &dh, &dfull);
+                    if (vgpuForceFullUpload || (hasDirty && dfull)) {
+                        slotDirtyFull[0] = YES;
+                        slotDirtyFull[1] = YES;
+                        slotDirtyValid[0] = NO;
+                        slotDirtyValid[1] = NO;
+                        vgpuForceFullUpload = NO;
+                    } else if (hasDirty && dw > 0u && dh > 0u && dx < w && dy < h) {
+                        if (dw > w - dx) dw = w - dx;
+                        if (dh > h - dy) dh = h - dy;
+                        if (dw > 0u && dh > 0u) {
+                            uint32_t x1 = dx + dw;
+                            uint32_t y1 = dy + dh;
+                            for (int s = 0; s < 2; s++) {
+                                if (slotDirtyFull[s]) continue;
+                                if (!slotDirtyValid[s]) {
+                                    slotDirtyValid[s] = YES;
+                                    slotDirtyX0[s] = dx;
+                                    slotDirtyY0[s] = dy;
+                                    slotDirtyX1[s] = x1;
+                                    slotDirtyY1[s] = y1;
+                                } else {
+                                    if (dx < slotDirtyX0[s]) slotDirtyX0[s] = dx;
+                                    if (dy < slotDirtyY0[s]) slotDirtyY0[s] = dy;
+                                    if (x1 > slotDirtyX1[s]) slotDirtyX1[s] = x1;
+                                    if (y1 > slotDirtyY1[s]) slotDirtyY1[s] = y1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                /* Double-buffer 2D textures across the 2 in-flight command buffers so
+                 * replaceRegion: never mutates a texture currently sampled by the GPU. */
+                uint32_t slot = texSlotIndex & 1u;
+                id<MTLTexture> targetTex = (slot == 0u) ? texture : backTexture;
+                uint32_t targetW = (slot == 0u) ? texW : backTexW;
+                uint32_t targetH = (slot == 0u) ? texH : backTexH;
+                if (!targetTex || targetW != w || targetH != h) {
                     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                                   width:w
                                                                                                  height:h
                                                                                               mipmapped:NO];
                     td.usage = MTLTextureUsageShaderRead;
-                    texture = [device newTextureWithDescriptor:td];
-                    if (!texture) {
-                        texW = 0;
-                        texH = 0;
-                        return;
+                    targetTex = [device newTextureWithDescriptor:td];
+                    if (slot == 0u) {
+                        texture = targetTex;
+                        texW = targetTex ? w : 0u;
+                        texH = targetTex ? h : 0u;
+                    } else {
+                        backTexture = targetTex;
+                        backTexW = targetTex ? w : 0u;
+                        backTexH = targetTex ? h : 0u;
                     }
-                    texW = w;
-                    texH = h;
-                    recreatedTex = YES;
+                    if (!targetTex) return;
+                    slotDirtyFull[slot] = YES;
+                    slotDirtyValid[slot] = NO;
                 }
 
-                if (vgpuMode) {
-                    uint32_t dx = 0u, dy = 0u, dw = 0u, dh = 0u;
-                    int dfull = 0;
-                    int hasDirty = hv_fb_display_consume_vgpu_dirty(fb, &dx, &dy, &dw, &dh, &dfull);
-                    if (recreatedTex || vgpuForceFullUpload || (hasDirty && dfull)) {
-                        [texture replaceRegion:MTLRegionMake2D(0, 0, w, h)
-                                   mipmapLevel:0
-                                     withBytes:px
-                                   bytesPerRow:stride];
-                        vgpuForceFullUpload = NO;
-                    } else if (hasDirty && dw > 0u && dh > 0u) {
-                        if (dx < w && dy < h) {
-                            if (dw > w - dx) dw = w - dx;
-                            if (dh > h - dy) dh = h - dy;
-                            if (dw > 0u && dh > 0u) {
-                                const uint8_t *src = px + (size_t)dy * stride + (size_t)dx * 4u;
-                                [texture replaceRegion:MTLRegionMake2D(dx, dy, dw, dh)
-                                           mipmapLevel:0
-                                             withBytes:src
-                                           bytesPerRow:stride];
-                            }
-                        }
+                if (!vgpuMode || slotDirtyFull[slot]) {
+                    [targetTex replaceRegion:MTLRegionMake2D(0, 0, w, h)
+                                 mipmapLevel:0
+                                   withBytes:px
+                                 bytesPerRow:stride];
+                } else if (slotDirtyValid[slot]) {
+                    uint32_t x0 = slotDirtyX0[slot];
+                    uint32_t y0 = slotDirtyY0[slot];
+                    uint32_t x1 = slotDirtyX1[slot];
+                    uint32_t y1 = slotDirtyY1[slot];
+                    if (x1 > w) x1 = w;
+                    if (y1 > h) y1 = h;
+                    if (x0 < x1 && y0 < y1) {
+                        const uint8_t *src = px + (size_t)y0 * stride + (size_t)x0 * 4u;
+                        [targetTex replaceRegion:MTLRegionMake2D(x0, y0, x1 - x0, y1 - y0)
+                                     mipmapLevel:0
+                                       withBytes:src
+                                     bytesPerRow:stride];
                     }
-                } else {
-                    [texture replaceRegion:MTLRegionMake2D(0, 0, w, h)
-                               mipmapLevel:0
-                                 withBytes:px
-                               bytesPerRow:stride];
                 }
-                uploadTex = texture;
+                slotDirtyFull[slot] = NO;
+                slotDirtyValid[slot] = NO;
+                uploadTex = targetTex;
             }
             id<MTLRenderPipelineState> activePipe = pipeline;
             if (useSrgb && [self ensureSrgbPipelineLocked] && srgbPipeline) {
@@ -791,27 +870,53 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
                 vgpuSnap.cursor_w <= 256u && vgpuSnap.cursor_h <= 256u &&
                 vgpuSnap.cursor_stride >= vgpuSnap.cursor_w * 4u) {
                 if ([self ensureCursorPipelineLocked]) {
-                    BOOL recreatedCur = NO;
-                    if (!cursorTexture || cursorTexW != vgpuSnap.cursor_w || cursorTexH != vgpuSnap.cursor_h) {
-                        MTLTextureDescriptor *ctd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
-                                                                                                       width:vgpuSnap.cursor_w
-                                                                                                      height:vgpuSnap.cursor_h
-                                                                                                   mipmapped:NO];
-                        ctd.usage = MTLTextureUsageShaderRead;
-                        cursorTexture = [device newTextureWithDescriptor:ctd];
-                        cursorTexW = cursorTexture ? vgpuSnap.cursor_w : 0u;
-                        cursorTexH = cursorTexture ? vgpuSnap.cursor_h : 0u;
-                        recreatedCur = YES;
-                    }
-                    if (cursorTexture) {
-                        if (recreatedCur || lastCursorTexGen != vgpuSnap.cursor_tex_gen) {
-                            [cursorTexture replaceRegion:MTLRegionMake2D(0, 0, vgpuSnap.cursor_w, vgpuSnap.cursor_h)
-                                             mipmapLevel:0
-                                               withBytes:vgpuSnap.cursor_pixels
-                                             bytesPerRow:vgpuSnap.cursor_stride];
-                            lastCursorTexGen = vgpuSnap.cursor_tex_gen;
+                    uint32_t curSlot = activeCursorSlot & 1u;
+                    id<MTLTexture> curSlotTex = (curSlot == 0u) ? cursorTexture : cursorTextureBack;
+                    uint32_t curSlotW = (curSlot == 0u) ? cursorTexW : cursorTexWBack;
+                    uint32_t curSlotH = (curSlot == 0u) ? cursorTexH : cursorTexHBack;
+                    uint64_t curSlotGen = (curSlot == 0u) ? lastCursorTexGen : lastCursorTexGenBack;
+                    id<MTLTexture> chosenCurTex = nil;
+                    if (curSlotTex && curSlotW == vgpuSnap.cursor_w && curSlotH == vgpuSnap.cursor_h &&
+                        curSlotGen == vgpuSnap.cursor_tex_gen) {
+                        chosenCurTex = curSlotTex;
+                    } else {
+                        uint32_t nextSlot = (curSlot ^ 1u) & 1u;
+                        id<MTLTexture> nextTex = (nextSlot == 0u) ? cursorTexture : cursorTextureBack;
+                        uint32_t nextW = (nextSlot == 0u) ? cursorTexW : cursorTexWBack;
+                        uint32_t nextH = (nextSlot == 0u) ? cursorTexH : cursorTexHBack;
+                        if (!nextTex || nextW != vgpuSnap.cursor_w || nextH != vgpuSnap.cursor_h) {
+                            MTLTextureDescriptor *ctd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                           width:vgpuSnap.cursor_w
+                                                                                                          height:vgpuSnap.cursor_h
+                                                                                                       mipmapped:NO];
+                            ctd.usage = MTLTextureUsageShaderRead;
+                            nextTex = [device newTextureWithDescriptor:ctd];
+                            if (nextSlot == 0u) {
+                                cursorTexture = nextTex;
+                                cursorTexW = nextTex ? vgpuSnap.cursor_w : 0u;
+                                cursorTexH = nextTex ? vgpuSnap.cursor_h : 0u;
+                            } else {
+                                cursorTextureBack = nextTex;
+                                cursorTexWBack = nextTex ? vgpuSnap.cursor_w : 0u;
+                                cursorTexHBack = nextTex ? vgpuSnap.cursor_h : 0u;
+                            }
                         }
-                        uploadCursorTex = cursorTexture;
+                        if (nextTex) {
+                            [nextTex replaceRegion:MTLRegionMake2D(0, 0, vgpuSnap.cursor_w, vgpuSnap.cursor_h)
+                                       mipmapLevel:0
+                                         withBytes:vgpuSnap.cursor_pixels
+                                       bytesPerRow:vgpuSnap.cursor_stride];
+                            if (nextSlot == 0u) {
+                                lastCursorTexGen = vgpuSnap.cursor_tex_gen;
+                            } else {
+                                lastCursorTexGenBack = vgpuSnap.cursor_tex_gen;
+                            }
+                            activeCursorSlot = nextSlot;
+                            chosenCurTex = nextTex;
+                        }
+                    }
+                    if (chosenCurTex) {
+                        uploadCursorTex = chosenCurTex;
                         curCursorPipe = cursorPipeline;
                         curW = vgpuSnap.cursor_w;
                         curH = vgpuSnap.cursor_h;
@@ -843,8 +948,11 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
 
             os_unfair_lock_lock(&lock);
             unfairLocked = YES;
-            BOOL validTex = (uploadTex == texture || uploadTex == ioSurfaceTexture ||
+            BOOL validTex = (uploadTex == texture || uploadTex == backTexture || uploadTex == ioSurfaceTexture ||
                              (directMetalTex != nil && uploadTex == directMetalTex));
+            if (drawCursor && uploadCursorTex != cursorTexture && uploadCursorTex != cursorTextureBack) {
+                drawCursor = NO;
+            }
             if (!fb || layer != curLayer || curLayer.hidden || !validTex || !queue || !activePipe) {
                 return;
             }
@@ -924,6 +1032,9 @@ static uint64_t quick_frame_hash_parity(const uint8_t *px, uint32_t w, uint32_t 
             [cb presentDrawable:drawable];
             [cb commit];
 
+            if (uploadTex == texture || uploadTex == backTexture) {
+                texSlotIndex = (uploadTex == texture) ? 1u : 0u;
+            }
             if (vgpuMode) {
                 lastVgpuEpoch = vgpuSnap.epoch;
             } else {
@@ -981,6 +1092,14 @@ void hv_fb_metal_destroy(HvFbDisplay *fb) {
         p->texture = nil;
         p->texW = 0;
         p->texH = 0;
+        p->backTexture = nil;
+        p->backTexW = 0;
+        p->backTexH = 0;
+        p->texSlotIndex = 0;
+        p->slotDirtyFull[0] = YES;
+        p->slotDirtyFull[1] = YES;
+        p->slotDirtyValid[0] = NO;
+        p->slotDirtyValid[1] = NO;
         p->ioSurfaceTexture = nil;
         p->lastIoSurfaceID = 0u;
         p->ioTexW = 0;
@@ -989,8 +1108,13 @@ void hv_fb_metal_destroy(HvFbDisplay *fb) {
         p->cursorTexture = nil;
         p->cursorTexW = 0;
         p->cursorTexH = 0;
+        p->cursorTextureBack = nil;
+        p->cursorTexWBack = 0;
+        p->cursorTexHBack = 0;
         p->cursorPipeline = nil;
         p->lastCursorTexGen = 0;
+        p->lastCursorTexGenBack = 0;
+        p->activeCursorSlot = 0;
         p->presentQueue = nil;
         p->fb = NULL;
         os_unfair_lock_unlock(&p->lock);
@@ -1675,8 +1799,8 @@ static int vgpu_hostmem_unmap(void *opaque, uint32_t res_id) {
     return rc;
 }
 
-static void vgpu_sync_cursor0(HvVirtioGpuPci *g) {
-    if (!g || !g->fb || !g->gpu) return;
+static int vgpu_sync_cursor0_ex(HvVirtioGpuPci *g, int notify_present) {
+    if (!g || !g->fb || !g->gpu) return 0;
     HengeGpuCursorState cur;
     hengelinux_render_lock();
     if (henge_virtio_gpu_get_cursor_state(g->gpu, 0u, &cur) == 0 && cur.visible && cur.pixels != NULL) {
@@ -1688,11 +1812,18 @@ static void vgpu_sync_cursor0(HvVirtioGpuPci *g) {
                                  cur.texture_gen, cur.position_gen);
     }
     hengelinux_render_unlock();
-    hv_fb_metal_notify_present(g->fb);
+    if (notify_present) {
+        hv_fb_metal_notify_present(g->fb);
+    }
+    return 1;
 }
 
-static void vgpu_sync_scanout0(HvVirtioGpuPci *g, int force_full) {
-    if (!g || !g->fb || !g->gpu) return;
+static void vgpu_sync_cursor0(HvVirtioGpuPci *g) {
+    (void)vgpu_sync_cursor0_ex(g, 1);
+}
+
+static int vgpu_sync_scanout0_ex(HvVirtioGpuPci *g, int force_full, int notify_present) {
+    if (!g || !g->fb || !g->gpu) return 0;
     const uint8_t *px = NULL;
     uint32_t w = 0, h = 0, stride = 0;
     int wake = 0;
@@ -1743,9 +1874,14 @@ static void vgpu_sync_scanout0(HvVirtioGpuPci *g, int force_full) {
         hv_fb_display_set_host_buffer(g->fb, NULL, 0u, 0u, 0u, 0u);
     }
     hengelinux_render_unlock();
-    if (wake) {
+    if (wake && notify_present) {
         hv_fb_metal_notify_present(g->fb);
     }
+    return wake;
+}
+
+static void vgpu_sync_scanout0(HvVirtioGpuPci *g, int force_full) {
+    (void)vgpu_sync_scanout0_ex(g, force_full, 1);
 }
 
 static void vgpu_worker_display_event(void *opaque, uint32_t scanout_id, bool is_cursor, bool force_full) {
@@ -2024,6 +2160,7 @@ static void vgpu_notify(HvVirtio *v, int q) {
     if (!g || !g->gpu) return;
     HvVirtqElem e;
     int any = 0;
+    int need_present = 0;
     while (hv_virtq_pop(v, q, &e) > 0) {
         uint8_t hdr[24];
         memset(hdr, 0, sizeof hdr);
@@ -2061,7 +2198,7 @@ static void vgpu_notify(HvVirtio *v, int q) {
             bool move_only = (type == HENGE_VIRTIO_GPU_CMD_MOVE_CURSOR);
             henge_virtio_gpu_update_cursor(g->gpu, scanout_id, res_id, cx, cy, hot_x, hot_y, move_only);
             if (scanout_id == 0u) {
-                vgpu_sync_cursor0(g);
+                need_present |= vgpu_sync_cursor0_ex(g, 0);
             }
             resp_type = HENGE_VIRTIO_GPU_RESP_OK_NODATA;
         } else if (type == HENGE_VIRTIO_GPU_CMD_GET_DISPLAY_INFO) {
@@ -2140,7 +2277,7 @@ static void vgpu_notify(HvVirtio *v, int q) {
             hv_virtq_read(v, &e, 24, args, 8);
             uint32_t res_id = args[0];
             uint32_t nr_entries = args[1];
-            if (nr_entries > 4096u) {
+            if (nr_entries > 16384u) {
                 resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
             } else {
                 HengeGpuBackingEntry *entries = nr_entries ? calloc(nr_entries, sizeof(*entries)) : NULL;
@@ -2182,15 +2319,22 @@ static void vgpu_notify(HvVirtio *v, int q) {
             memcpy(&rh, req + 12, 4);
             memcpy(&off, req + 16, 8);
             memcpy(&res_id, req + 24, 4);
+            int is_live_res = (res_id != 0u && res_id == henge_virtio_gpu_scanout_resource(g->gpu, 0u));
+            HengeGpuCursorState cur_st;
+            int is_live_cur = (res_id != 0u &&
+                               henge_virtio_gpu_get_cursor_state(g->gpu, 0u, &cur_st) == 0 &&
+                               cur_st.resource_id == res_id);
+            if (is_live_res || is_live_cur) {
+                hengelinux_render_lock();
+            }
             resp_type = (henge_virtio_gpu_transfer_to_host_2d(g->gpu, res_id, rx, ry, rw, rh, off) == 0)
                 ? HENGE_VIRTIO_GPU_RESP_OK_NODATA
                 : HENGE_VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE;
-            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA) {
-                HengeGpuCursorState cur_st;
-                if (henge_virtio_gpu_get_cursor_state(g->gpu, 0u, &cur_st) == 0 &&
-                    cur_st.resource_id == res_id && cur_st.visible) {
-                    vgpu_sync_cursor0(g);
-                }
+            if (is_live_res || is_live_cur) {
+                hengelinux_render_unlock();
+            }
+            if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && is_live_cur && cur_st.visible) {
+                need_present |= vgpu_sync_cursor0_ex(g, 0);
             }
         } else if (type == HENGE_VIRTIO_GPU_CMD_SET_SCANOUT) {
             uint32_t req[6] = {0};
@@ -2199,7 +2343,7 @@ static void vgpu_notify(HvVirtio *v, int q) {
             resp_type = (uint32_t)henge_virtio_gpu_set_scanout_rect(
                 g->gpu, scanout_id, res_id, rx, ry, rw, rh);
             if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA && scanout_id == 0u) {
-                vgpu_sync_scanout0(g, 1);
+                need_present |= vgpu_sync_scanout0_ex(g, 1, 0);
                 static int logged_scanout = 0;
                 if (res_id != 0u && logged_scanout < 4) {
                     logged_scanout++;
@@ -2214,7 +2358,7 @@ static void vgpu_notify(HvVirtio *v, int q) {
                 g->gpu, type, ctx_id, res_id, 0u, req[2], req[3], 0u, NULL, 0u);
             if (resp_type == HENGE_VIRTIO_GPU_RESP_OK_NODATA &&
                 res_id == henge_virtio_gpu_scanout_resource(g->gpu, 0u)) {
-                vgpu_sync_scanout0(g, 0);
+                need_present |= vgpu_sync_scanout0_ex(g, 0, 0);
             }
         } else {
             resp_type = HENGE_VIRTIO_GPU_RESP_ERR_UNSPEC;
@@ -2237,6 +2381,7 @@ static void vgpu_notify(HvVirtio *v, int q) {
         hv_virtq_push(v, q, &e, written);
         any = 1;
     }
+    if (need_present) hv_fb_metal_notify_present(g->fb);
     if (any) hv_virtio_interrupt(v);
 }
 
