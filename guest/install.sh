@@ -396,11 +396,11 @@ if [ -n "$INVOKING_USER" ] && [ "$INVOKING_USER" != "root" ] && [ -x /bin/bash ]
     esac
 fi
 
-# 8. Trim heavy Ubuntu cloud background daemons, ensure Arch sudo/desktop user, and install virtio-gpu kernel module if absent
+# 8. Trim heavy Ubuntu cloud background daemons, disable post-provisioning cloud-init delays, ensure Arch sudo/desktop user, and install virtio-gpu kernel module if absent
 case "$DISTRO_ID" in
     arch|archarm)
         if [ "$SKIP_NETWORK" -eq 0 ] && command -v pacman >/dev/null 2>&1 && ! command -v sudo >/dev/null 2>&1; then
-            pacman -Sy --noconfirm --needed sudo >/dev/null 2>&1 || true
+            pacman -Syu --noconfirm --needed sudo >/dev/null 2>&1 || true
         fi
         mkdir -p /etc/sudoers.d
         printf '%%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/10-henge-wheel
@@ -420,6 +420,13 @@ case "$DISTRO_ID" in
         fi
         ;;
 esac
+if [ -d /etc/cloud ] && [ ! -e /etc/cloud/cloud-init.disabled ]; then
+    : > /etc/cloud/cloud-init.disabled
+    printf '[henge-install] Created /etc/cloud/cloud-init.disabled (prevents post-setup cloud-init stalls on reboot).\n'
+fi
+if [ "$INIT_SYS" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl mask systemd-networkd-wait-online.service >/dev/null 2>&1 || true
+fi
 if [ "$DISTRO_ID" = "ubuntu" ] && [ "$INIT_SYS" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now \
         snapd.service snapd.socket snapd.seeded.service \
@@ -432,8 +439,10 @@ if [ "$DISTRO_ID" = "ubuntu" ] && [ "$SKIP_NETWORK" -eq 0 ] && command -v apt-ge
         printf '[henge-install] Installing Ubuntu linux-modules-extra-%s for VirtIO-GPU KMS...\n' "$(uname -r)"
         DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
         if DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" >/dev/null 2>&1; then
+            mkdir -p /etc/modules-load.d
+            printf 'virtio_gpu\n' > /etc/modules-load.d/henge-virtio-gpu.conf
             update-initramfs -u >/dev/null 2>&1 || true
-            printf '[henge-install] Installed linux-modules-extra-%s (VirtIO-GPU ready on next boot).\n' "$(uname -r)"
+            printf '[henge-install] Installed linux-modules-extra-%s (switch Display Adapter to VirtIO-GPU 2D KMS for full resolution).\n' "$(uname -r)"
         fi
     fi
 fi
@@ -532,6 +541,8 @@ if command -v apt-get >/dev/null 2>&1; then
     fi
     if [ "$DISTRO" = "ubuntu" ]; then
         if apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" 2>/dev/null; then
+            mkdir -p /etc/modules-load.d
+            printf 'virtio_gpu\n' > /etc/modules-load.d/henge-virtio-gpu.conf
             update-initramfs -u >/dev/null 2>&1 || true
         fi
     fi
@@ -596,7 +607,7 @@ elif command -v apk >/dev/null 2>&1; then
     rc-update add polkit default >/dev/null 2>&1 || true
     rc-update add sddm default >/dev/null 2>&1 || true
 elif command -v pacman >/dev/null 2>&1; then
-    pacman -Sy --noconfirm --needed \
+    pacman -Syu --noconfirm --needed \
         sudo xorg-server xf86-video-fbdev xf86-input-libinput mesa mesa-utils \
         lxqt openbox sddm qterminal pcmanfm-qt breeze-icons ttf-dejavu \
         polkit lxqt-policykit
@@ -945,6 +956,13 @@ UEOF
         udevadm trigger --subsystem-match=graphics >/dev/null 2>&1 || true
         udevadm trigger --subsystem-match=drm >/dev/null 2>&1 || true
     fi
+fi
+
+if [ -d /etc/cloud ] && [ ! -e /etc/cloud/cloud-init.disabled ]; then
+    : > /etc/cloud/cloud-init.disabled
+fi
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl mask systemd-networkd-wait-online.service >/dev/null 2>&1 || true
 fi
 
 printf '[henge-desktop] Desktop installed (%s)! Reboot now with: %s reboot\n' "$SESSION_PREF" "$ELEV_CMD"

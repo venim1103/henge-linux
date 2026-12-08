@@ -443,7 +443,8 @@ int henge_cidata_write_image(const char *out_path,
         "  id0:\n"
         "    match:\n"
         "      name: \"e*\"\n"
-        "    dhcp4: true\n";
+        "    dhcp4: true\n"
+        "    optional: true\n";
 
     if (meta_len <= 0 || (size_t)meta_len >= sizeof(meta_data) ||
         user_len <= 0 || (size_t)user_len >= sizeof(user_data)) {

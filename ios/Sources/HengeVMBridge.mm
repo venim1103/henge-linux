@@ -10,6 +10,7 @@
 #include "henge_virgl_worker.h"
 #include "henge_qcow2.h"
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -32,6 +33,8 @@ static NSString *const HengeVMErrorDomain = @"io.hengelinux.vm";
     BOOL _stopping;
     BOOL _vmCreated;
     dispatch_queue_t _stopQueue;
+    dispatch_queue_t _gpuResizeQueue;
+    std::atomic<uint64_t> _vmGen;
     uint32_t _activeRamMiB;
     int _activeCpuCount;
     uint32_t _lastDisplayWidth;
@@ -84,6 +87,8 @@ static void henge_on_vm_exit(int reason) {
         _stopping = NO;
         _vmCreated = NO;
         _stopQueue = dispatch_queue_create("io.hengelinux.vm.stop", DISPATCH_QUEUE_SERIAL);
+        _gpuResizeQueue = dispatch_queue_create("io.hengelinux.vm.gpu_resize", DISPATCH_QUEUE_SERIAL);
+        _vmGen.store(0ULL, std::memory_order_relaxed);
         _activeRamMiB = 0;
         _activeCpuCount = 4;
         _lastDisplayWidth = 1024U;
@@ -438,7 +443,12 @@ static void henge_on_vm_exit(int reason) {
     _lastDisplayHeight = height;
 #if HENGE_HAS_UPSTREAM_ENGINE && defined(HENGE_WINVM_HAS_V4_RESIZE)
     if (_running && _vmCreated) {
-        hv_winvm_set_virtio_gpu_size(width, height);
+        uint64_t gen = _vmGen.load(std::memory_order_acquire);
+        dispatch_async(_gpuResizeQueue, ^{
+            if (self->_vmGen.load(std::memory_order_acquire) == gen) {
+                hv_winvm_set_virtio_gpu_size(width, height);
+            }
+        });
     }
 #endif
 }
@@ -450,7 +460,13 @@ static void henge_on_vm_exit(int reason) {
             refreshHz:(uint32_t)refreshHz {
 #if HENGE_HAS_UPSTREAM_ENGINE && defined(HENGE_WINVM_HAS_V6_DUAL_SCANOUT)
     if (_running && _vmCreated) {
-        hv_winvm_set_virtio_gpu_scanout(scanoutId, width, height, enabled ? 1 : 0, refreshHz);
+        uint64_t gen = _vmGen.load(std::memory_order_acquire);
+        int en = enabled ? 1 : 0;
+        dispatch_async(_gpuResizeQueue, ^{
+            if (self->_vmGen.load(std::memory_order_acquire) == gen) {
+                hv_winvm_set_virtio_gpu_scanout(scanoutId, width, height, en, refreshHz);
+            }
+        });
     }
 #else
     (void)scanoutId; (void)width; (void)height; (void)enabled; (void)refreshHz;
@@ -468,7 +484,14 @@ static void henge_on_vm_exit(int reason) {
     henge_gpu_telemetry_set_target_refresh_hz(clamped);
 #if HENGE_HAS_UPSTREAM_ENGINE && defined(HENGE_WINVM_HAS_V6_DUAL_SCANOUT)
     if (_running && _vmCreated) {
-        hv_winvm_set_virtio_gpu_scanout(0U, _lastDisplayWidth, _lastDisplayHeight, 1, clamped);
+        uint64_t gen = _vmGen.load(std::memory_order_acquire);
+        uint32_t w = _lastDisplayWidth;
+        uint32_t h = _lastDisplayHeight;
+        dispatch_async(_gpuResizeQueue, ^{
+            if (self->_vmGen.load(std::memory_order_acquire) == gen) {
+                hv_winvm_set_virtio_gpu_scanout(0U, w, h, 1, clamped);
+            }
+        });
     }
 #endif
 }
@@ -1025,6 +1048,7 @@ static void henge_on_vm_exit(int reason) {
     _guestRamBytes = (size_t)alignedBytes;
     _activeRamMiB = (uint32_t)cfg.ram_mb;
     _activeCpuCount = cfg.ncpus;
+    _vmGen.fetch_add(1ULL, std::memory_order_acq_rel);
     _vmCreated = YES;
     _running = YES;
     NSString *gpuLabel = @"2D GOP";
@@ -1109,6 +1133,7 @@ static void henge_on_vm_exit(int reason) {
         return;
     }
     hengelinux_console_append_line("[bridge] stopGuest requested");
+    _vmGen.fetch_add(1ULL, std::memory_order_acq_rel);
     hengelinux_set_display_presentation_paused(false);
 #if HENGE_HAS_UPSTREAM_ENGINE
     if (_vmCreated) {
@@ -1160,6 +1185,7 @@ static void henge_on_vm_exit(int reason) {
     }
 
     hengelinux_console_append_line("[bridge] stopGuestAsync requested");
+    _vmGen.fetch_add(1ULL, std::memory_order_acq_rel);
     hengelinux_set_display_presentation_paused(false);
 #if HENGE_HAS_UPSTREAM_ENGINE
     if (hadVM) {
