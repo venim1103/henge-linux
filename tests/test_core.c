@@ -1043,7 +1043,7 @@ static void test_cidata_fat16_generator(void) {
 
         const char *udata = (const char *)(uimg + 67U * 512U);
         size_t ulen = (4224U - 67U) * 512U;
-        bool has_bash = false, has_nocloud = false, has_snapd = false, has_growpart = false, has_legacy_list = false, has_dsmode = false;
+        bool has_bash = false, has_nocloud = false, has_snapd = false, has_growpart = false, has_legacy_list = false, has_dsmode = false, has_optional = false;
         for (size_t i = 0U; i + 32U < ulen; i++) {
             if (!has_bash && memcmp(udata + i, "shell: /bin/bash\n", 17U) == 0) has_bash = true;
             if (!has_nocloud && memcmp(udata + i, "datasource_list: [NoCloud, None]", 32U) == 0) has_nocloud = true;
@@ -1051,8 +1051,9 @@ static void test_cidata_fat16_generator(void) {
             if (!has_growpart && memcmp(udata + i, "resize_rootfs: true", 19U) == 0) has_growpart = true;
             if (!has_legacy_list && memcmp(udata + i, "  list: |\n", 10U) == 0) has_legacy_list = true;
             if (!has_dsmode && memcmp(udata + i, "dsmode: local\n", 14U) == 0) has_dsmode = true;
+            if (!has_optional && memcmp(udata + i, "optional: true\n", 15U) == 0) has_optional = true;
         }
-        HENGE_CHECK(has_bash && has_nocloud && has_snapd && has_growpart && !has_legacy_list && has_dsmode);
+        HENGE_CHECK(has_bash && has_nocloud && has_snapd && has_growpart && !has_legacy_list && has_dsmode && has_optional);
         free(uimg);
         remove(ubuntu_seed);
     }
@@ -1512,6 +1513,19 @@ static void test_phase030c_swapchain_jetsam_cache_telemetry(void) {
     uint16_t pclk60 = (uint16_t)(edid60[54] | ((uint16_t)edid60[55] << 8));
     uint16_t pclk120 = (uint16_t)(edid120[54] | ((uint16_t)edid120[55] << 8));
     HENGE_CHECK(pclk120 >= (uint16_t)(pclk60 * 2U - 2U) && pclk120 <= (uint16_t)(pclk60 * 2U + 2U));
+    /* Standard Timing slots include 1280x720@60 (0x81,0xC0) and 1920x1080@60 (0xD1,0xC0). */
+    HENGE_CHECK(edid60[38] == 0x81U && edid60[39] == 0xC0U);
+    HENGE_CHECK(edid60[48] == 0xD1U && edid60[49] == 0xC0U);
+    /* 4K@120 Hz exceeds 16-bit EDID 1.4 pclk_10khz and must step down cleanly to valid 4K@60 Hz. */
+    HENGE_CHECK(henge_virtio_gpu_set_display_mode(vgpu, 0U, 3840U, 2160U, true) == 0);
+    HENGE_CHECK(henge_virtio_gpu_set_refresh_hz(vgpu, 0U, 120U) == 0);
+    uint8_t edid4k[128];
+    HENGE_CHECK(henge_virtio_gpu_get_edid(vgpu, 0U, edid4k) == 0);
+    uint16_t pclk4k = (uint16_t)(edid4k[54] | ((uint16_t)edid4k[55] << 8));
+    HENGE_CHECK(pclk4k == 52680U);
+    uint8_t sum4k = 0U;
+    for (size_t i = 0U; i < 128U; i++) sum4k = (uint8_t)(sum4k + edid4k[i]);
+    HENGE_CHECK(sum4k == 0U);
     henge_virtio_gpu_destroy(vgpu);
 
     /* 4. Bounded LRU shader disk cache (put, size query, get, eviction, clear). */

@@ -72,13 +72,13 @@ struct DistroCatalogItem: Identifiable, Hashable, Sendable {
         DistroCatalogItem(
             id: "alpine-323-cloud",
             name: "Alpine Linux 3.23 ARM64",
-            subtitle: "Ultra-lightweight musl + OpenRC UEFI QCOW2 · fast boot",
+            subtitle: "Ultra-lightweight musl + OpenRC UEFI QCOW2 · VirtIO-GPU KMS · fast boot",
             distroTag: "alpine",
             downloadURL: URL(string: "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/cloud/alpine-3.23.6-aarch64-uefi-cloudinit-r0.qcow2")!,
             fileName: "alpine-3.23.6-aarch64-uefi-cloudinit-r0.qcow2",
             approxSizeLabel: "~237 MiB",
             recommendedDiskGiB: 8,
-            recommendedGpuBackend: 0,
+            recommendedGpuBackend: 2,
             needsCidata: true
         ),
         DistroCatalogItem(
@@ -285,7 +285,7 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
             distroTag: distroTag,
             ramMiB: ramMiB,
             cpuCount: cpuCount,
-            gpuBackend: ["debian", "fedora", "opensuse"].contains(distroTag) ? 2 : 0,
+            gpuBackend: ["debian", "alpine", "fedora", "opensuse"].contains(distroTag) ? 2 : 0,
             targetDiskSizeGiB: max(diskGiB, 8)
         )
 

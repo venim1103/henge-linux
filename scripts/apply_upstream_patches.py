@@ -1467,12 +1467,75 @@ void hv_acpi_build_and_register(HvFwCfg *fw, int ncpus, uint64_t ram_size, int s
     virtio_blk_h = upstream / "devices/virtio_blk.h"
     patch_file(
         virtio_blk_h,
-        "hv_virtio_blk_set_next_blk_size",
+        "int stop;",
+        """    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t worker[HV_VBLK_WORKERS];
+} HvVirtioBlk;""",
+        """    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_t worker[HV_VBLK_WORKERS];
+    int stop;
+} HvVirtioBlk;""",
+    )
+    patch_file(
+        virtio_blk_h,
+        "hv_virtio_blk_destroy",
         "HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int apple_variant);",
         """HvVirtioBlk *hv_virtio_blk_create(HvMachine *m, HvPcie *bus, HvDisk *disk, int apple_variant);
-void hv_virtio_blk_set_next_blk_size(uint32_t blk_size);""",
+void hv_virtio_blk_set_next_blk_size(uint32_t blk_size);
+void hv_virtio_blk_destroy(HvVirtioBlk *b);""",
     )
     virtio_blk_c = upstream / "devices/virtio_blk.c"
+    patch_file(
+        virtio_blk_c,
+        "__atomic_load_n(&b->stop, __ATOMIC_ACQUIRE)",
+        """        pthread_mutex_lock(&b->mu);
+        while (b->fence || b->claimed == __atomic_load_n(&b->submitted, __ATOMIC_ACQUIRE)) pthread_cond_wait(&b->cv, &b->mu);
+        HvVblkReq *r = &b->ring[b->claimed % HV_VBLK_RING];""",
+        """        pthread_mutex_lock(&b->mu);
+        while (!__atomic_load_n(&b->stop, __ATOMIC_ACQUIRE) &&
+               (b->fence || b->claimed == __atomic_load_n(&b->submitted, __ATOMIC_ACQUIRE)))
+            pthread_cond_wait(&b->cv, &b->mu);
+        if (__atomic_load_n(&b->stop, __ATOMIC_ACQUIRE)) {
+            pthread_mutex_unlock(&b->mu);
+            break;
+        }
+        HvVblkReq *r = &b->ring[b->claimed % HV_VBLK_RING];""",
+    )
+    patch_file(
+        virtio_blk_c,
+        "void hv_virtio_blk_destroy(HvVirtioBlk *b)",
+        """void hv_virtio_blk_drain(HvVirtioBlk *b) {
+    while (__atomic_load_n(&b->completed, __ATOMIC_ACQUIRE) != b->submitted) usleep(100);
+    hv_virtio_blk_poll(b);
+}""",
+        """void hv_virtio_blk_drain(HvVirtioBlk *b) {
+    while (__atomic_load_n(&b->completed, __ATOMIC_ACQUIRE) != b->submitted) usleep(100);
+    hv_virtio_blk_poll(b);
+}
+
+void hv_virtio_blk_destroy(HvVirtioBlk *b) {
+    if (!b) return;
+    pthread_mutex_lock(&b->mu);
+    __atomic_store_n(&b->stop, 1, __ATOMIC_RELEASE);
+    pthread_cond_broadcast(&b->cv);
+    pthread_cond_broadcast(&b->done_cv);
+    pthread_mutex_unlock(&b->mu);
+    for (int i = 0; i < HV_VBLK_WORKERS; i++) {
+        if (b->worker[i]) {
+            pthread_join(b->worker[i], NULL);
+            b->worker[i] = 0;
+        }
+    }
+    pthread_cond_destroy(&b->done_cv);
+    pthread_cond_destroy(&b->cv);
+    pthread_mutex_destroy(&b->mu);
+    free(b->ring);
+    b->ring = NULL;
+    free(b);
+}""",
+    )
     patch_file(
         virtio_blk_c,
         "g_next_vblk_size",
@@ -2303,6 +2366,10 @@ void hv_winvirt_destroy(HvWinVirt *b) {
         b->vgpu = NULL;
         hengelinux_render_unlock();
     }
+    if (b->vblk1) {
+        hv_virtio_blk_destroy(b->vblk1);
+        b->vblk1 = NULL;
+    }
     if (b->fb) {
         hv_fb_metal_destroy(b->fb);
         pthread_mutex_destroy(&b->fb->mu);
@@ -2337,7 +2404,6 @@ void hv_winvirt_destroy(HvWinVirt *b) {
     free(b->snd); b->snd = NULL;
     free(b->vinput_kbd); b->vinput_kbd = NULL;
     free(b->vinput_tab); b->vinput_tab = NULL;
-    free(b->vblk1); b->vblk1 = NULL;
     b->ram = NULL;
     b->ram_size = 0;
     b->m = NULL;
@@ -2551,6 +2617,7 @@ void hv_winvm_notify_memory_warning(void);""",
         """static _Atomic int stop_requested;
 static _Atomic int cpu0_running;
 static _Atomic int vm_initialized;
+static pthread_mutex_t vgpu_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t cpu0_tid;
 static int cpu0_started;
 static pthread_t kicker_tid;
@@ -2673,7 +2740,10 @@ void hv_winvm_stop(void) {
         kicker_started = 0;
     }
     hv_winvm_flush_disks();
-    if (atomic_exchange_explicit(&vm_initialized, 0, memory_order_acq_rel)) {
+    pthread_mutex_lock(&vgpu_cfg_mu);
+    int was_init = atomic_exchange_explicit(&vm_initialized, 0, memory_order_acq_rel);
+    pthread_mutex_unlock(&vgpu_cfg_mu);
+    if (was_init) {
         os_unfair_lock_lock(&display_lock);
         atomic_store_explicit(&display_fb, NULL, memory_order_release);
         os_unfair_lock_unlock(&display_lock);
@@ -2698,12 +2768,19 @@ void hv_winvm_stop(void) {
         "void hv_winvm_request_display_refresh(",
         "void hv_winvm_power_button(void) {",
         """void hv_winvm_set_virtio_gpu_size(uint32_t width, uint32_t height) {
-    hv_winvirt_set_virtio_gpu_size(&board, width, height);
+    pthread_mutex_lock(&vgpu_cfg_mu);
+    if (atomic_load_explicit(&vm_initialized, memory_order_acquire)) {
+        hv_winvirt_set_virtio_gpu_size(&board, width, height);
+    }
+    pthread_mutex_unlock(&vgpu_cfg_mu);
 }
 
 void hv_winvm_set_virtio_gpu_scanout(uint32_t scanout_id, uint32_t width, uint32_t height, int enabled, uint32_t refresh_hz) {
-    if (!atomic_load_explicit(&vm_initialized, memory_order_acquire)) return;
-    hv_winvirt_set_virtio_gpu_scanout(&board, scanout_id, width, height, enabled, refresh_hz);
+    pthread_mutex_lock(&vgpu_cfg_mu);
+    if (atomic_load_explicit(&vm_initialized, memory_order_acquire)) {
+        hv_winvirt_set_virtio_gpu_scanout(&board, scanout_id, width, height, enabled, refresh_hz);
+    }
+    pthread_mutex_unlock(&vgpu_cfg_mu);
 }
 
 void hv_winvm_notify_memory_warning(void) {

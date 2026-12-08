@@ -388,7 +388,7 @@ $SUDO tee "$MNT_DIR/usr/local/bin/henge-install-desktop" >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "[henge-linux] Installing LXQt desktop, SDDM, sudo, Polkit, and Xorg fbdev/libinput drivers..."
-pacman -Sy --needed --noconfirm sudo lxqt openbox sddm xorg-server xorg-xinit xf86-video-fbdev xf86-input-libinput ttf-dejavu polkit lxqt-policykit
+pacman -Syu --needed --noconfirm sudo lxqt openbox sddm xorg-server xorg-xinit xf86-video-fbdev xf86-input-libinput ttf-dejavu polkit lxqt-policykit
 mkdir -p /etc/sudoers.d
 printf '%%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/10-henge-wheel
 chmod 0440 /etc/sudoers.d/10-henge-wheel

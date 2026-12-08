@@ -626,10 +626,18 @@ int henge_virtio_gpu_get_edid(const HengeVirtioGpuDevice *dev,
     out_edid[35] = 0x21U;
     out_edid[36] = 0x08U;
     out_edid[37] = 0x00U;
-    /* Unused standard timing slots filled with 0x01, 0x01 */
-    for (size_t i = 38U; i < 54U; i++) {
-        out_edid[i] = 0x01U;
-    }
+    /* Standard timing slots (8 x 2 bytes): common widescreen 60 Hz modes */
+    static const uint8_t kStdTimings[16] = {
+        0x81U, 0xC0U, /* 1280x720@60  (16:9)  */
+        0x81U, 0x00U, /* 1280x800@60  (16:10) */
+        0x95U, 0x00U, /* 1440x900@60  (16:10) */
+        0xA9U, 0xC0U, /* 1600x900@60  (16:9)  */
+        0xB3U, 0x00U, /* 1680x1050@60 (16:10) */
+        0xD1U, 0xC0U, /* 1920x1080@60 (16:9)  */
+        0xD1U, 0x00U, /* 1920x1200@60 (16:10) */
+        0x01U, 0x01U  /* Unused slot          */
+    };
+    memcpy(out_edid + 38, kStdTimings, sizeof(kStdTimings));
 
     /* Detailed Timing Descriptor #1 (bytes 54..71): width x height @ refresh_hz */
     uint32_t hblank = 160U;
@@ -639,6 +647,10 @@ int henge_virtio_gpu_get_edid(const HengeVirtioGpuDevice *dev,
     uint32_t vfp = 3U;
     uint32_t vsync = 6U;
     uint64_t pclk_10khz = ((uint64_t)(width + hblank) * (uint64_t)(height + vblank) * (uint64_t)refresh_hz) / 10000ULL;
+    if (pclk_10khz > 65535ULL && refresh_hz > 60U) {
+        refresh_hz = 60U;
+        pclk_10khz = ((uint64_t)(width + hblank) * (uint64_t)(height + vblank) * (uint64_t)refresh_hz) / 10000ULL;
+    }
     if (pclk_10khz == 0ULL) pclk_10khz = 1ULL;
     if (pclk_10khz > 65535ULL) pclk_10khz = 65535ULL;
 

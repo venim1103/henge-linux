@@ -49,6 +49,9 @@ enum ExternalDisplayResolutionPreset: String, CaseIterable, Identifiable, Sendab
         case .uhd4k:
             return (3840, 2160)
         case .auto:
+            if nativeSize.width < 320 || nativeSize.height < 240 {
+                return (1920, 1080)
+            }
             let rawW = max(Int(nativeSize.width.rounded()), 640)
             let rawH = max(Int(nativeSize.height.rounded()), 480)
             let landW = max(rawW, rawH)
