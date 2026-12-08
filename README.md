@@ -23,6 +23,14 @@
 
 ---
 
+## Getting Started Demo
+
+Watch the full setup walkthrough on iPhone (sideloading via SideStore, enabling JIT with StikDebug, downloading EDK2 firmware + Ubuntu 24.04 LTS, running one-tap `Setup` + `henge-install-desktop`, and booting into LXQt):
+
+https://github.com/user-attachments/assets/d7b148ab-b43c-4b13-8554-91c6a5525954
+
+---
+
 ## What's New in `v0.4.2`
 
 - **Multi-VM Stability & Non-Blocking Teardown:** Added `hv_virtio_blk_destroy()` to stop and join all 4 `virtio-blk` worker threads on VM stop (fixing heap-reuse mutex deadlocks, cross-distro `CIDATA` stalls, and `0x8BADF00D` watchdog kills across sequential VM switches), joined `cpu0_thread` deterministically before freeing VM state, moved VM stop/RAM release off the UI main thread (`stopGuest(completion:)`), and serialized VirtIO-GPU scanout/resize calls onto a generation-guarded background queue.
