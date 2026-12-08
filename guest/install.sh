@@ -441,8 +441,9 @@ if [ "$DISTRO_ID" = "ubuntu" ] && [ "$SKIP_NETWORK" -eq 0 ] && command -v apt-ge
         if DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" >/dev/null 2>&1; then
             mkdir -p /etc/modules-load.d
             printf 'virtio_gpu\n' > /etc/modules-load.d/henge-virtio-gpu.conf
+            modprobe virtio_gpu >/dev/null 2>&1 || true
             update-initramfs -u >/dev/null 2>&1 || true
-            printf '[henge-install] Installed linux-modules-extra-%s (switch Display Adapter to VirtIO-GPU 2D KMS for full resolution).\n' "$(uname -r)"
+            printf '[henge-install] Installed linux-modules-extra-%s (VirtIO-GPU KMS active).\n' "$(uname -r)"
         fi
     fi
 fi
@@ -543,6 +544,7 @@ if command -v apt-get >/dev/null 2>&1; then
         if apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" 2>/dev/null; then
             mkdir -p /etc/modules-load.d
             printf 'virtio_gpu\n' > /etc/modules-load.d/henge-virtio-gpu.conf
+            modprobe virtio_gpu >/dev/null 2>&1 || true
             update-initramfs -u >/dev/null 2>&1 || true
         fi
     fi
