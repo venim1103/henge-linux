@@ -1,6 +1,6 @@
-# HengeLinux (`v0.4.1`) Setup & Sideloading Guide
+# HengeLinux (`v0.4.2`) Setup & Sideloading Guide
 
-This guide walks through installing **`HengeLinux` `v0.4.1`** on a non-jailbroken iPhone or iPad (**iOS 18.0 – iOS 27+**), downloading or importing ARM64 Linux distributions, enabling JIT with **StikDebug** + **LocalDevVPN**, configuring **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan 1.4 via Metal 4 KosmicKrisp / MoltenVK)**, **VirGL 3D Metal (ANGLE)**, or **2D VirtIO-GPU KMS**, installing an **LXQt Wayland or X11** graphical desktop with Vulkan ICD and Mesa Zink tooling, and using **USB-C / HDMI External Displays**, hardware keyboards/mice, and the **Safari OAuth / WebDAV** guest bridge.
+This guide walks through installing **`HengeLinux` `v0.4.2`** on a non-jailbroken iPhone or iPad (**iOS 18.0 – iOS 27+**), downloading or importing ARM64 Linux distributions, enabling JIT with **StikDebug** + **LocalDevVPN**, configuring **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan 1.4 via Metal 4 KosmicKrisp / MoltenVK)**, **VirGL 3D Metal (ANGLE)**, or **2D VirtIO-GPU KMS**, installing an **LXQt Wayland or X11** graphical desktop with Vulkan ICD and Mesa Zink tooling, and using **USB-C / HDMI External Displays**, hardware keyboards/mice, and the **Safari OAuth / WebDAV** guest bridge.
 
 ---
 
@@ -8,7 +8,7 @@ This guide walks through installing **`HengeLinux` `v0.4.1`** on a non-jailbroke
 
 | File | Required | Where to Download | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`HengeLinux-unsigned.ipa`** | **Yes** | [Releases (`v0.4.1`)](https://github.com/venim1103/henge-linux/releases) *(or [Nightly (`latest-ipa`)](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/HengeLinux-unsigned.ipa))* | iOS `18.0+` app (`HengeLinux.app`) + embedded JIT helper extension (`HengeLinuxJITExtension.appex`) + static `ANGLE` / `libepoxy` / `libvirglrenderer` (in-process Venus) + dynamic `MoltenVK.framework v1.4.2` & `KosmicKrisp.framework` (Mesa `26.3.1` Metal 4) |
+| **`HengeLinux-unsigned.ipa`** | **Yes** | [Releases (`v0.4.2`)](https://github.com/venim1103/henge-linux/releases) *(or [Nightly (`latest-ipa`)](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/HengeLinux-unsigned.ipa))* | iOS `18.0+` app (`HengeLinux.app`) + embedded JIT helper extension (`HengeLinuxJITExtension.appex`) + static `ANGLE` / `libepoxy` / `libvirglrenderer` (in-process Venus) + dynamic `MoltenVK.framework v1.4.2` & `KosmicKrisp.framework` (Mesa `26.3.1` Metal 4) |
 | **`code.fd` & `vars.fd`** | **Yes** *(One-Time)* | In-app (**Machines → Download Distros & Firmware**) or [Releases](https://github.com/venim1103/henge-linux/releases) | 64 MiB TianoCore EDK2 AArch64 UEFI firmware + NVRAM template (automatically shared in `Documents/Firmware/` across all VMs) |
 | **Linux Disk / Cloud / ISO Image** | **Yes** | In-app **Distro & Firmware Gallery**, [`archlinux.hvsparse`](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/archlinux.hvsparse), or any official ARM64 `.qcow2` / `.img` / `.iso` | Pre-built Arch Linux image (~294 MiB) or any unmodified official ARM64 Linux cloud image or Live/Netinstall ISO |
 | **`henge-jit.js`** | **Optional** *(iOS 26+ TXM)* | [`ios/Resources/henge-jit.js`](https://raw.githubusercontent.com/venim1103/henge-linux/main/ios/Resources/henge-jit.js) | Optional custom GDB RSP script for iOS 26/27+ TXM (stock StikDebug `universal.js` works out of the box; iOS 18 needs no script) |
@@ -78,8 +78,8 @@ Open the **Hardware** tab to tune the selected VM:
    - **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan)** *(Recommended)*: Dual-context VirtIO-GPU 1.2+ combining ANGLE Metal VirGL ES 3.0 for desktop compositors/DRI3 with in-process **VirtIO-GPU Venus Vulkan 1.4 (`KosmicKrisp` Metal 4 on iOS 26+ Apple7+ / `MoltenVK v1.4.2` on iOS 18–25)** over a zero-copy `2 GiB` PCIe BAR 2 SHM window for native Vulkan graphics (`vkcube`), Mesa Zink (`henge-gl-zink`), and GPU compute (`llama-bench` / `ggml-vulkan`).
    - **Venus Vulkan 1.4 (Compute / No VirGL):** Dedicated single-backend Venus Vulkan 1.4 mode that skips ANGLE/VirGL initialization to save host RAM on headless/compute VMs (no Xorg/Wayland VirGL/DRI3).
    - **3D VirtIO-GPU VirGL (ANGLE Metal):** Hardware-accelerated OpenGL ES 3.0 / VirGL 3D on Apple Silicon Metal via zero-copy `IOSurfaceRef` + `MTLSharedEvent` swapchains, persistent `128 MiB` Metal shader cache, and automatic 5-frame crash recovery fallback.
-   - **2D VirtIO-GPU KMS (EDID + Metal):** Native `/dev/dri/card0` KMS with alpha-blended Metal hardware cursor, dirty-rect partial uploads, and dynamic EDID 1.4 resolutions (`1024×768` portrait / widescreen landscape / up to `4K UHD` external) with minimal RAM overhead.
-   - **2D UEFI GOP (Metal):** Universal `simpledrm`/`efifb` framebuffer — ideal for initial Ubuntu Cloud boots before `linux-modules-extra` (`virtio-gpu.ko`) is installed.
+   - **2D VirtIO-GPU KMS (EDID + Metal):** Native `/dev/dri/card0` KMS with double-buffered Metal uploads, alpha-blended Metal hardware cursor, and dynamic EDID 1.4 resolutions (`1024×768` portrait / widescreen landscape / up to `4K UHD` external) with minimal RAM overhead. Default for Debian, Ubuntu, Alpine, Fedora, and openSUSE (automatically falls back to UEFI GOP `ramfb` until `virtio_gpu.ko` loads).
+   - **2D UEFI GOP (Metal):** Universal `simpledrm`/`efifb` framebuffer (`800×600` fixed) for minimal recovery or custom kernels without `virtio-gpu`.
 3. **Vulkan Driver, GPU Budget, Refresh Rate & External Display:**
    - **Vulkan Driver (Venus)** *(shown in Hybrid 3D / Venus modes)*: Pick **`Auto (Recommended)`** (selects **KosmicKrisp Metal 4** on iOS 26+ Apple7+ GPUs — HUD displays **`Hybrid KK` / `Venus KK`** — or **MoltenVK Metal 3** on iOS 18–25), **`MoltenVK (Metal 3)`**, or **`KosmicKrisp (Metal 4 · iOS 26+)`**.
    - Set **VRAM Ceiling** (`Auto`, `256`, `512`, or `1,024 MiB` — set **`512 MiB`** when running Vulkan LLM/compute workloads such as `llama-bench`), **Target Refresh Rate** (`30 Hz`, `60 Hz`, or `120 Hz` ProMotion with automatic thermal step-down), **External Resolution** (`Auto`, `720p`, `900p`, `1080p`, `1440p`, `4K UHD`), **Dual Scanout (Extended Mode)**, **OLED Screen Saver Auto-Dim**, and **Clear Metal Shader Cache** (clears both ANGLE and KosmicKrisp Mesa disk caches).
@@ -103,7 +103,8 @@ Open the **Hardware** tab to tune the selected VM:
    sudo henge-install-desktop --x11       # Openbox / Xorg + LXQt + SDDM
    sudo reboot
    ```
-   - Automatically installs desktop packages and Mesa Venus Vulkan ICDs (`vulkan-virtio` / `mesa-vulkan-drivers` + `vulkan-tools`) via the distro's native package manager (`pacman`, `apt-get`, `dnf`, `zypper`, `apk`, `xbps`), installs `linux-modules-extra` on Ubuntu for VirtIO-GPU KMS/3D, grants non-root `/dev/dri/renderD*` `uaccess`, and enables `henge-xorg-autodetect` so switching between 2D GOP, 2D KMS, VirGL 3D, and Hybrid 3D works cleanly across reboots.
+   - Tip: In the **`ttyAMA0`** terminal tab, tap **`Setup`** right after **`Fit`** to run the guest-tools installer in one tap (automatically using `doas` on Alpine, root/`sudo` on Arch, and `sudo` elsewhere). Tap the top-right **`↑ NL`** scrollback pill to jump to the top, or the bottom-right **`↓`** pill to return to the bottom.
+   - Automatically installs desktop packages and Mesa Venus Vulkan ICDs (`vulkan-virtio` / `mesa-vulkan-drivers` + `vulkan-tools`) via the distro's native package manager (`pacman`, `apt-get`, `dnf`, `zypper`, `apk`, `xbps`), installs & live-loads `linux-modules-extra` (`virtio_gpu`) on Ubuntu for VirtIO-GPU KMS/3D, grants non-root `/dev/dri/renderD*` `uaccess`, disables post-provisioning `cloud-init` delays, and enables `henge-xorg-autodetect` so switching between 2D GOP, 2D KMS, VirGL 3D, and Hybrid 3D works cleanly across reboots.
 2. **Verifying Vulkan 1.4, GPU Compute & Mesa Zink (`Hybrid 3D`):**
    ```sh
    vulkaninfo --summary                         # Should list: Virtio-GPU Venus (Apple ... GPU)
@@ -155,8 +156,8 @@ make hvsparse
 
 - **3D VirGL Auto-Recovery Banner appears after a crash:**
   - HengeLinux's 5-frame crash sentinel automatically falls the VM back to **2D VirtIO-GPU KMS** if a 3D boot terminates unexpectedly (usually from Jetsam RAM pressure on a free-account standard ledger). Open **Information → View Boot & Serial Logs → Saved Log** to inspect the exact crash tail, lower **Guest RAM** slightly (e.g., `1,664`–`1,792 MiB` on 8 GB iPhones with VirGL 3D), or tap **Clear Metal Shader Cache** in **Hardware**, then tap **Retry VirGL 3D**.
-- **Black screen or missing `/dev/dri/card0` on Ubuntu Cloud with 2D KMS / VirGL 3D:**
-  - Ubuntu Cloud omits `virtio-gpu.ko` by default. Boot once with **2D UEFI GOP**, run the Guest Tools `install.sh` + `sudo henge-install-desktop` (which installs `linux-modules-extra` and updates initramfs), then switch back to **2D KMS** or **VirGL 3D**.
+- **Fixed `800×600` resolution or missing `/dev/dri/card0` on Ubuntu Cloud:**
+  - Ensure **Hardware → Display Adapter** is set to **2D VirtIO-GPU KMS** (or **Hybrid 3D**) rather than **2D UEFI GOP**, and run the Guest Tools **`Setup`** button + `sudo henge-install-desktop` (which installs and loads `linux-modules-extra` `virtio_gpu` and updates initramfs).
 - **JIT stuck on `Standby` or fails after 15 seconds:**
   - Ensure **LocalDevVPN** is connected, then tap **Enable JIT via StikDebug** in the **Machines** tab. On iOS 26+ TXM, confirm `universal.js` (or `henge-jit.js`) is assigned to `HengeLinux` in StikDebug.
 - **Inspecting Engine, VirGL, or Serial Logs:**
