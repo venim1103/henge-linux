@@ -7,6 +7,7 @@ import UIKit
 /// or clamshell trackpad deck.
 struct SessionView: View {
     let profile: MachineProfile
+    var distroTag: String = ""
     @ObservedObject var lifecycle: MetalLifecycleGuard
     @ObservedObject var externalDisplay: ExternalDisplayManager
     @ObservedObject private var hardwareInput = HardwareInputManager.shared
@@ -142,6 +143,7 @@ struct SessionView: View {
                         .allowsHitTesting(activeTab == .display)
 
                         InteractiveSerialTerminalView(
+                            distroTag: distroTag,
                             isActiveTab: activeTab == .terminal,
                             showModifierBar: showModifierBar,
                             compactBar: isLandscape || isSoftwareKeyboardVisible,
@@ -566,7 +568,6 @@ struct SessionView: View {
                 focusSoftwareKeyboard = false
                 focusTerminalKeyboard = false
                 releaseActiveModifiers()
-                HengeVMBridge.shared.stopGuest()
                 onStopSession()
             }
         }
@@ -2438,6 +2439,7 @@ private struct TermRepeatKeyBody: View {
 
 /// Interactive VT100/xterm-256color PL011 (`ttyAMA0`) terminal tab embedded in `SessionView`.
 private struct InteractiveSerialTerminalView: View {
+    let distroTag: String
     let isActiveTab: Bool
     let showModifierBar: Bool
     let compactBar: Bool
@@ -2457,6 +2459,20 @@ private struct InteractiveSerialTerminalView: View {
 
     private var needsSizeSync: Bool {
         syncedCols != gridCols || syncedRows != gridRows
+    }
+
+    private var setupCommand: String {
+        let scheme = "http"
+        let gateway = "10.0.2.4"
+        let scriptURL = "\(scheme)://\(gateway)/.henge/guest-tools/install.sh"
+        let tag = distroTag.lowercased()
+        if tag == "alpine" {
+            return "curl -fsSL \(scriptURL) > install.sh && doas sh install.sh\r"
+        }
+        if tag == "arch" {
+            return "curl -fsSL \(scriptURL) > install.sh && { [ \"$(id -u)\" -eq 0 ] && sh install.sh || sudo sh install.sh; }\r"
+        }
+        return "curl -fsSL \(scriptURL) > install.sh && sudo sh install.sh\r"
     }
 
     private func enqueue(_ cmd: SerialTerminalCommand) {
@@ -2510,12 +2526,15 @@ private struct InteractiveSerialTerminalView: View {
                         .tint(inAlternateScreen ? .secondary : (needsSizeSync ? .orange : .green))
                         .disabled(inAlternateScreen)
 
-                        TermRepeatKeyButton(label: "PgUp") {
-                            enqueue(.sendSequence(UUID(), "\u{1B}[5~"))
+                        Button("Setup") {
+                            enqueue(.sendSequence(UUID(), setupCommand))
                         }
-                        TermRepeatKeyButton(label: "PgDn") {
-                            enqueue(.sendSequence(UUID(), "\u{1B}[6~"))
-                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(compactBar ? .mini : .small)
+                        .font(.caption.monospaced())
+                        .tint(inAlternateScreen ? .secondary : .cyan)
+                        .disabled(inAlternateScreen)
+
                         termSeqButton("Ins", seq: "\u{1B}[2~")
                         TermRepeatKeyButton(label: "Del") {
                             enqueue(.sendSequence(UUID(), "\u{1B}[3~"))
@@ -2609,6 +2628,13 @@ private struct InteractiveSerialTerminalView: View {
                         .buttonStyle(.bordered)
                         .controlSize(compactBar ? .mini : .small)
                         .font(.caption.monospaced())
+
+                        TermRepeatKeyButton(label: "PgUp") {
+                            enqueue(.sendSequence(UUID(), "\u{1B}[5~"))
+                        }
+                        TermRepeatKeyButton(label: "PgDn") {
+                            enqueue(.sendSequence(UUID(), "\u{1B}[6~"))
+                        }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, compactBar ? 4 : 7)

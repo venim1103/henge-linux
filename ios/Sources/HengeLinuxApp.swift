@@ -113,6 +113,7 @@ struct HengeLinuxApp: App {
     @State private var expandDiskGiB: Int = 16
     @State private var fileImportMode: FileImportMode = .pairingPlist
     @State private var isStartingMachine: Bool = false
+    @State private var isStoppingMachine: Bool = false
     @State private var bootWarning: String?
     @State private var bootErrorAlert: String?
     @State private var posture: DevicePosture = .singleScreen
@@ -130,6 +131,7 @@ struct HengeLinuxApp: App {
                 if isRunning {
                     SessionView(
                         profile: selectedProfile,
+                        distroTag: vmStore.selectedMachine.distroTag,
                         lifecycle: lifecycle,
                         externalDisplay: externalDisplay,
                         posture: $posture,
@@ -137,15 +139,16 @@ struct HengeLinuxApp: App {
                         onStopSession: {
                             UserDefaults.standard.set(false, forKey: "hengeGpuInitInProgress")
                             UserDefaults.standard.removeObject(forKey: "hengeGpuInitMachineID")
-                            if HengeVMBridge.shared.isRunning {
-                                HengeVMBridge.shared.stopGuest()
-                            }
                             isRunning = false
                             bootWarning = nil
-                            jitClient.prepareForReboot()
-                            memoryRefreshTick &+= 1
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                            isStoppingMachine = true
+                            HengeVMBridge.shared.stopGuest {
+                                isStoppingMachine = false
+                                jitClient.prepareForReboot()
                                 memoryRefreshTick &+= 1
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                                    memoryRefreshTick &+= 1
+                                }
                             }
                         }
                     )
@@ -598,7 +601,7 @@ struct HengeLinuxApp: App {
     }
 
     private func startSelectedMachine() {
-        guard !isStartingMachine, !isPreparingDisk, !isRunning else {
+        guard !isStartingMachine, !isStoppingMachine, !HengeVMBridge.shared.isStopping, !isPreparingDisk, !isRunning else {
             return
         }
         isStartingMachine = true
@@ -830,10 +833,12 @@ struct HengeLinuxApp: App {
                             startSelectedMachine()
                         } label: {
                             Label(
-                                isPreparingDisk
-                                    ? "Unpacking Disk Image..."
-                                    : (isStartingMachine ? "Preparing JIT..." : "Boot \(activeVM.name)"),
-                                systemImage: (isPreparingDisk || isStartingMachine) ? "hourglass" : "play.fill"
+                                isStoppingMachine
+                                    ? "Stopping VM..."
+                                    : (isPreparingDisk
+                                        ? "Unpacking Disk Image..."
+                                        : (isStartingMachine ? "Preparing JIT..." : "Boot \(activeVM.name)")),
+                                systemImage: (isStoppingMachine || isPreparingDisk || isStartingMachine) ? "hourglass" : "play.fill"
                             )
                             .font(.headline)
                             .frame(maxWidth: .infinity)
@@ -841,7 +846,7 @@ struct HengeLinuxApp: App {
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
-                        .disabled(isStartingMachine || isPreparingDisk)
+                        .disabled(isStoppingMachine || isStartingMachine || isPreparingDisk)
                     }
                     .padding(.vertical, 6)
                 } header: {

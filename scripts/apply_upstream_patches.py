@@ -2551,6 +2551,8 @@ void hv_winvm_notify_memory_warning(void);""",
         """static _Atomic int stop_requested;
 static _Atomic int cpu0_running;
 static _Atomic int vm_initialized;
+static pthread_t cpu0_tid;
+static int cpu0_started;
 static pthread_t kicker_tid;
 static int kicker_started;""",
     )
@@ -2635,10 +2637,10 @@ void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
         pthread_attr_t attr;
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 8u << 20);
-        pthread_t ct;
-        if (pthread_create(&ct, &attr, cpu0_thread, NULL) == 0) {
-            pthread_detach(ct);
+        if (pthread_create(&cpu0_tid, &attr, cpu0_thread, NULL) == 0) {
+            cpu0_started = 1;
         } else {
+            cpu0_started = 0;
             atomic_store_explicit(&cpu0_running, 0, memory_order_release);
         }
         pthread_attr_destroy(&attr);
@@ -2651,10 +2653,20 @@ void hv_winvm_stop(void) {
     for (int i = 0; i < ncpus; i++) cpus[i].halted = 3;
     hv_machine_kick_all(&m);
     for (int i = 0; i < ncpus; i++) hv_cpu_wake(&cpus[i]);
-    for (int i = 0; i < 250 && atomic_load_explicit(&cpu0_running, memory_order_acquire); i++) {
+    /* Re-assert halted=3 on every iteration so concurrent GIC/PSCI wakes cannot
+     * keep a vCPU alive while tearing down, then deterministically join cpu0_tid
+     * (which itself runs join_secondaries()) before freeing machine/board/RAM. */
+    for (int i = 0; i < 1500 && atomic_load_explicit(&cpu0_running, memory_order_acquire); i++) {
+        for (int c = 0; c < ncpus; c++) cpus[c].halted = 3;
         hv_machine_kick_all(&m);
         for (int c = 0; c < ncpus; c++) hv_cpu_wake(&cpus[c]);
         usleep(2000);
+    }
+    if (cpu0_started) {
+        if (!pthread_equal(pthread_self(), cpu0_tid)) {
+            pthread_join(cpu0_tid, NULL);
+        }
+        cpu0_started = 0;
     }
     if (kicker_started) {
         pthread_join(kicker_tid, NULL);
@@ -2673,8 +2685,11 @@ void hv_winvm_stop(void) {
         hv_machine_free(&m);
         hv_disk_close(&disk0);
         hv_disk_close(&disk1);
+        memset(&disk0, 0, sizeof disk0);
+        memset(&disk1, 0, sizeof disk1);
         memset(cpus, 0, sizeof cpus);
         memset(&board, 0, sizeof board);
+        exit_cb = NULL;
     }
 }""",
     )

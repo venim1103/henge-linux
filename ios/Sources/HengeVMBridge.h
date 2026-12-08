@@ -19,6 +19,7 @@ NS_SWIFT_UI_ACTOR
 
 @property (nonatomic, readonly) BOOL isEngineLinked;
 @property (nonatomic, readonly) BOOL isRunning;
+@property (nonatomic, readonly) BOOL isStopping;
 @property (nonatomic, readonly) BOOL isVirgl3DActive;
 @property (nonatomic, readonly) BOOL isVenusVulkanActive;
 @property (nonatomic, readonly, copy) NSString *activeVulkanIcdName;
@@ -110,6 +111,8 @@ NS_SWIFT_UI_ACTOR
 
 /// Stop the VM and release ledger-exempt guest RAM.
 - (void)stopGuest;
+/// Stop the VM off the main thread so a wedged guest never freezes the UI.
+- (void)stopGuestWithCompletion:(nullable void (^)(void))completion NS_SWIFT_NAME(stopGuest(completion:));
 
 /// Persist or query a checksummed background VM snapshot (`suspend.state`).
 - (BOOL)saveBackgroundSnapshot;

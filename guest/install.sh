@@ -396,7 +396,30 @@ if [ -n "$INVOKING_USER" ] && [ "$INVOKING_USER" != "root" ] && [ -x /bin/bash ]
     esac
 fi
 
-# 8. Trim heavy Ubuntu cloud background daemons and install virtio-gpu kernel module if absent
+# 8. Trim heavy Ubuntu cloud background daemons, ensure Arch sudo/desktop user, and install virtio-gpu kernel module if absent
+case "$DISTRO_ID" in
+    arch|archarm)
+        if [ "$SKIP_NETWORK" -eq 0 ] && command -v pacman >/dev/null 2>&1 && ! command -v sudo >/dev/null 2>&1; then
+            pacman -Sy --noconfirm --needed sudo >/dev/null 2>&1 || true
+        fi
+        mkdir -p /etc/sudoers.d
+        printf '%%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/10-henge-wheel
+        chmod 0440 /etc/sudoers.d/10-henge-wheel
+        if ! id -u linux >/dev/null 2>&1 && ! id -u arch >/dev/null 2>&1; then
+            if command -v useradd >/dev/null 2>&1; then
+                useradd -m -G wheel,video,input,audio -s /bin/bash linux >/dev/null 2>&1 || true
+                printf 'linux:linux\n' | chpasswd >/dev/null 2>&1 || true
+                printf '[henge-install] Created Arch desktop/sudo user "linux" (password: "linux").\n'
+            fi
+        else
+            for u in linux arch; do
+                if id -u "$u" >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
+                    usermod -aG wheel,video,input,audio "$u" >/dev/null 2>&1 || true
+                fi
+            done
+        fi
+        ;;
+esac
 if [ "$DISTRO_ID" = "ubuntu" ] && [ "$INIT_SYS" = "systemd" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now \
         snapd.service snapd.socket snapd.seeded.service \
@@ -463,22 +486,12 @@ if [ "$SESSION_PREF" = "auto" ]; then
         SESSION_PREF="x11"
     else
         case "$DISTRO" in
-            alpine|arch|fedora|opensuse*|void)
+            alpine|arch|archarm|fedora|opensuse*|void)
                 SESSION_PREF="wayland"
                 ;;
             debian|ubuntu)
-                if command -v apt-get >/dev/null 2>&1 && command -v apt-cache >/dev/null 2>&1; then
-                    export DEBIAN_FRONTEND=noninteractive
-                    apt-get update
-                    APT_UPDATED=1
-                    if apt-cache show lxqt-wayland-session >/dev/null 2>&1; then
-                        SESSION_PREF="wayland"
-                    else
-                        SESSION_PREF="x11"
-                    fi
-                else
-                    SESSION_PREF="x11"
-                fi
+                # Default Debian & Ubuntu (24.04/26.04) to X11 so lxqt-panel & Openbox work out of the box
+                SESSION_PREF="x11"
                 ;;
             *)
                 if [ -e /dev/dri/renderD128 ]; then
@@ -499,7 +512,8 @@ if command -v apt-get >/dev/null 2>&1; then
         apt-get update
     fi
     apt-get install -y --no-install-recommends \
-        lxqt-core openbox sddm xorg xserver-xorg-video-fbdev qterminal pcmanfm-qt \
+        lxqt-core lxqt-panel lxqt-session lxqt-globalkeys openbox sddm \
+        xorg xserver-xorg-video-fbdev qterminal pcmanfm-qt \
         lxqt-themes breeze-icon-theme hicolor-icon-theme fonts-dejavu-core \
         desktop-file-utils shared-mime-info dbus-x11 scrot \
         libgl1-mesa-dri libegl-mesa0 libgles2 mesa-utils
@@ -510,6 +524,10 @@ if command -v apt-get >/dev/null 2>&1; then
         if ! apt-get install -y --no-install-recommends lxqt-wayland-session labwc xwayland wayland-protocols 2>/dev/null; then
             printf '[henge-desktop] lxqt-wayland-session unavailable on %s; keeping X11 LXQt session.\n' "$DISTRO"
             SESSION_PREF="x11"
+        else
+            for wl_pkg in qt6-wayland liblayershellqtinterface6 layer-shell-qt; do
+                apt-get install -y --no-install-recommends "$wl_pkg" 2>/dev/null || true
+            done
         fi
     fi
     if [ "$DISTRO" = "ubuntu" ]; then
@@ -579,13 +597,28 @@ elif command -v apk >/dev/null 2>&1; then
     rc-update add sddm default >/dev/null 2>&1 || true
 elif command -v pacman >/dev/null 2>&1; then
     pacman -Sy --noconfirm --needed \
-        xorg-server xf86-video-fbdev xf86-input-libinput mesa mesa-utils \
+        sudo xorg-server xf86-video-fbdev xf86-input-libinput mesa mesa-utils \
         lxqt openbox sddm qterminal pcmanfm-qt breeze-icons ttf-dejavu \
         polkit lxqt-policykit
     pacman -S --noconfirm --needed vulkan-virtio vulkan-tools 2>/dev/null || true
     if [ "$SESSION_PREF" = "wayland" ]; then
         pacman -S --noconfirm --needed labwc lxqt-wayland-session xorg-xwayland 2>/dev/null || true
     fi
+    mkdir -p /etc/sudoers.d
+    printf '%%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/10-henge-wheel
+    chmod 0440 /etc/sudoers.d/10-henge-wheel
+    ARCH_DESKTOP_USER=""
+    if id -u linux >/dev/null 2>&1; then
+        ARCH_DESKTOP_USER="linux"
+    elif id -u arch >/dev/null 2>&1; then
+        ARCH_DESKTOP_USER="arch"
+    else
+        ARCH_DESKTOP_USER="linux"
+        useradd -m -G wheel,video,input,audio -s /bin/bash "$ARCH_DESKTOP_USER" 2>/dev/null || true
+        printf '%s:%s\n' "$ARCH_DESKTOP_USER" "$ARCH_DESKTOP_USER" | chpasswd 2>/dev/null || true
+        printf '[henge-desktop] Created Arch desktop/sudo user "%s" (password: "%s").\n' "$ARCH_DESKTOP_USER" "$ARCH_DESKTOP_USER"
+    fi
+    usermod -aG wheel,video,input,audio "$ARCH_DESKTOP_USER" >/dev/null 2>&1 || true
     systemctl set-default graphical.target >/dev/null 2>&1 || true
     systemctl enable --force sddm >/dev/null 2>&1 || true
     systemctl enable polkit >/dev/null 2>&1 || true
@@ -764,7 +797,29 @@ polkit.addRule(function(action, subject) {
 PKEOF
 chmod 0644 /etc/polkit-1/rules.d/49-henge-power.rules
 
-# Provide a default desktop wallpaper/background when minimal images ship none (avoids solid black desktop)
+# Configure qterminal as the default terminal emulator so "Open in Terminal" never fails looking for xterm
+if command -v qterminal >/dev/null 2>&1; then
+    if command -v update-alternatives >/dev/null 2>&1 && [ -x /usr/bin/qterminal ]; then
+        update-alternatives --set x-terminal-emulator /usr/bin/qterminal >/dev/null 2>&1 || true
+    fi
+    if ! command -v xterm >/dev/null 2>&1; then
+        cat <<'XTEOF' > /usr/local/bin/xterm
+#!/bin/sh
+# Fallback xterm shim routing desktop "Open in Terminal" calls to qterminal.
+exec qterminal "$@"
+XTEOF
+        chmod 0755 /usr/local/bin/xterm
+    fi
+    mkdir -p /etc/xdg/libfm-qt
+    if [ ! -s /etc/xdg/libfm-qt/settings.conf ]; then
+        cat <<'LFEOF' > /etc/xdg/libfm-qt/settings.conf
+[System]
+Terminal=qterminal
+LFEOF
+    fi
+fi
+
+# Provide a default desktop wallpaper/background and Terminal=qterminal when minimal images ship none
 if [ ! -s /etc/xdg/pcmanfm-qt/lxqt/settings.conf ]; then
     WALLPAPER=""
     for wp in \
@@ -782,6 +837,9 @@ if [ ! -s /etc/xdg/pcmanfm-qt/lxqt/settings.conf ]; then
     mkdir -p /etc/xdg/pcmanfm-qt/lxqt
     if [ -n "$WALLPAPER" ]; then
         cat <<WEOF > /etc/xdg/pcmanfm-qt/lxqt/settings.conf
+[System]
+Terminal=qterminal
+
 [Desktop]
 BgColor=#1e293b
 Wallpaper=${WALLPAPER}
@@ -789,6 +847,9 @@ WallpaperMode=zoom
 WEOF
     else
         cat <<'WEOF' > /etc/xdg/pcmanfm-qt/lxqt/settings.conf
+[System]
+Terminal=qterminal
+
 [Desktop]
 BgColor=#1e293b
 WallpaperMode=color
@@ -828,10 +889,13 @@ if [ -n "$DEFAULT_SESSION" ]; then
         fi
     } > /var/lib/sddm/state.conf
     chown sddm:sddm /var/lib/sddm /var/lib/sddm/state.conf 2>/dev/null || true
-    # Keep prebuilt Arch /etc/sddm.conf.d/hengelinux.conf aligned with chosen session
+    # Keep prebuilt Arch /etc/sddm.conf.d/hengelinux.conf aligned with chosen session & desktop user
     if [ -f /etc/sddm.conf.d/hengelinux.conf ]; then
         SESSION_BASENAME="$(basename "$DEFAULT_SESSION" .desktop)"
         sed -i -E "s|^Session=.*|Session=${SESSION_BASENAME}|" /etc/sddm.conf.d/hengelinux.conf 2>/dev/null || true
+        if [ -n "${ARCH_DESKTOP_USER:-}" ]; then
+            sed -i -E "s|^User=.*|User=${ARCH_DESKTOP_USER}|" /etc/sddm.conf.d/hengelinux.conf 2>/dev/null || true
+        fi
     fi
     printf '[henge-desktop] Default SDDM session set to %s.\n' "$DEFAULT_SESSION"
 fi
