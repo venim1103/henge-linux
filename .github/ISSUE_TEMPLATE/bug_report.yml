@@ -1,0 +1,87 @@
+name: Bug Report
+description: Report a crash, boot failure, GPU/display issue, or distro bug in HengeLinux
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing HengeLinux! Please include your device setup and the **Saved Log** from **Information → View Boot & Serial Logs** so we can diagnose issues quickly.
+
+  - type: input
+    id: version
+    attributes:
+      label: HengeLinux Version & Commit
+      description: Found in Information tab (e.g. v0.4.2, Nightly e48a64d)
+      placeholder: "v0.4.2 (e0c99a0)"
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device, iOS Version & Sideloader
+      description: Model, iOS version, sideloader (SideStore/AltStore/LiveContainer), and free vs paid Apple ID
+      placeholder: "iPhone 16 Pro, iOS 26.2, SideStore (free Apple ID), StikDebug"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: distro
+    attributes:
+      label: Linux Distribution
+      options:
+        - Arch Linux (Prebuilt)
+        - Debian 13
+        - Ubuntu 24.04 LTS
+        - Ubuntu 26.04 LTS
+        - Fedora 43
+        - Alpine 3.23
+        - openSUSE Tumbleweed
+        - Custom QCOW2 / IMG / Live ISO
+    validations:
+      required: true
+
+  - type: dropdown
+    id: display_adapter
+    attributes:
+      label: Display Adapter & Vulkan Driver
+      options:
+        - Hybrid 3D (VirGL ES 3.0 + Venus Vulkan — Auto/KosmicKrisp)
+        - Hybrid 3D (VirGL ES 3.0 + Venus Vulkan — MoltenVK)
+        - Venus Vulkan 1.4 (Compute / No VirGL)
+        - 3D VirtIO-GPU VirGL (ANGLE Metal)
+        - 2D VirtIO-GPU KMS (EDID + Metal)
+        - 2D UEFI GOP (Metal)
+    validations:
+      required: true
+
+  - type: input
+    id: vm_resources
+    attributes:
+      label: VM Hardware Settings
+      description: vCPU count, Guest RAM, VRAM Ceiling, and External Display (if used)
+      placeholder: "4 vCPU, 1.5 GiB RAM, VRAM Auto"
+    validations:
+      required: false
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe the issue and the exact steps to trigger it.
+      placeholder: |
+        1. Booted Ubuntu 24.04 with ...
+        2. Ran ...
+        3. Expected X, saw Y.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Saved Log / Engine Log
+      description: Paste output from Information → View Boot & Serial Logs (Engine or Saved Log tab). Remove any personal info if present.
+      render: text
+    validations:
+      required: false
