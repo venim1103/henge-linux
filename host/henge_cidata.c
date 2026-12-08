@@ -261,10 +261,19 @@ int henge_cidata_write_image(const char *out_path,
     escaped_pw[ep] = '\0';
 
     char meta_data[512];
-    int meta_len = snprintf(meta_data, sizeof(meta_data),
+    int meta_len = 0;
+    if (distro_tag != NULL && str_eq_ci(distro_tag, "ubuntu")) {
+        meta_len = snprintf(meta_data, sizeof(meta_data),
+                            "instance-id: %s\n"
+                            "local-hostname: %s\n"
+                            "dsmode: local\n",
+                            inst_id, hostname);
+    } else {
+        meta_len = snprintf(meta_data, sizeof(meta_data),
                             "instance-id: %s\n"
                             "local-hostname: %s\n",
                             inst_id, hostname);
+    }
 
     char user_data[4096];
     int user_len = 0;

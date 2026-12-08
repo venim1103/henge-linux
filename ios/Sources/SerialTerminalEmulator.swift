@@ -1297,6 +1297,8 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
     )
     private var serialCursor: UInt64 = 0
     private var scrollOffsetLines: Int = 0
+    private var scrollTopPillRect: CGRect = .zero
+    private var scrollBottomPillRect: CGRect = .zero
     private var panResidualY: CGFloat = 0
     private var pollTimer: Timer?
     private var editMenuInteraction: UIEditMenuInteraction?
@@ -1763,12 +1765,28 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
     // MARK: - Touch Gestures & Edit Menu
 
     @objc private func handleTap(_ gr: UITapGestureRecognizer) {
+        let pt = gr.location(in: self)
+        if !emulator.isUsingAlternateScreen && scrollOffsetLines > 0 {
+            if !scrollTopPillRect.isEmpty && scrollTopPillRect.contains(pt) {
+                let top = emulator.scrollback.count
+                if scrollOffsetLines != top {
+                    scrollOffsetLines = top
+                    setNeedsDisplay()
+                }
+                return
+            }
+            if !scrollBottomPillRect.isEmpty && scrollBottomPillRect.contains(pt) {
+                scrollOffsetLines = 0
+                setNeedsDisplay()
+                return
+            }
+        }
         if !keyboardProxy.isFirstResponder {
             wantsSoftwareKeyboard = true
             onFocusChanged?(true)
         }
         if emulator.mouseTrackingEnabled && emulator.sgrMouseMode {
-            let coord = cellCoord(for: gr.location(in: self))
+            let coord = cellCoord(for: pt)
             sendSgrMouse(button: 0, col: coord.col, row: coord.row, release: false)
             sendSgrMouse(button: 0, col: coord.col, row: coord.row, release: true)
         }
@@ -1984,7 +2002,8 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
             }
         }
 
-        // 5. Subtle scrollback indicator pill when scrolled up.
+        // 5. Tappable scrollback navigation pills when scrolled up:
+        //    top-right `↑ NL` jumps to the top; bottom-right `↓` jumps back to the bottom.
         if clampedScroll > 0 {
             let label = "↑ \(clampedScroll)L" as NSString
             let attrs: [NSAttributedString.Key: Any] = [
@@ -2002,6 +2021,36 @@ final class SerialTerminalCanvasView: UIView, @MainActor UIEditMenuInteractionDe
             UIColor(white: 0.22, alpha: 0.88).setFill()
             path.fill()
             label.draw(at: CGPoint(x: pill.minX + 6, y: pill.minY + 3), withAttributes: attrs)
+            scrollTopPillRect = pill.insetBy(dx: -10, dy: -8)
+
+            let downLabel = "↓" as NSString
+            let downAttrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.monospacedSystemFont(ofSize: 12, weight: .bold),
+                .foregroundColor: UIColor.white,
+            ]
+            let downSz = downLabel.size(withAttributes: downAttrs)
+            let downW = max(downSz.width + 16, 28)
+            let downH = downSz.height + 8
+            let downPill = CGRect(
+                x: bounds.width - downW - 8,
+                y: max(pill.maxY + 8, bounds.height - downH - 8),
+                width: downW,
+                height: downH
+            )
+            let downPath = UIBezierPath(roundedRect: downPill, cornerRadius: 6)
+            UIColor(white: 0.22, alpha: 0.88).setFill()
+            downPath.fill()
+            downLabel.draw(
+                at: CGPoint(
+                    x: downPill.midX - downSz.width * 0.5,
+                    y: downPill.midY - downSz.height * 0.5
+                ),
+                withAttributes: downAttrs
+            )
+            scrollBottomPillRect = downPill.insetBy(dx: -10, dy: -8)
+        } else {
+            scrollTopPillRect = .zero
+            scrollBottomPillRect = .zero
         }
     }
 }

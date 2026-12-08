@@ -29,7 +29,9 @@ static NSString *const HengeVMErrorDomain = @"io.hengelinux.vm";
 
 @interface HengeVMBridge () {
     BOOL _running;
+    BOOL _stopping;
     BOOL _vmCreated;
+    dispatch_queue_t _stopQueue;
     uint32_t _activeRamMiB;
     int _activeCpuCount;
     uint32_t _lastDisplayWidth;
@@ -79,7 +81,9 @@ static void henge_on_vm_exit(int reason) {
     self = [super init];
     if (self) {
         _running = NO;
+        _stopping = NO;
         _vmCreated = NO;
+        _stopQueue = dispatch_queue_create("io.hengelinux.vm.stop", DISPATCH_QUEUE_SERIAL);
         _activeRamMiB = 0;
         _activeCpuCount = 4;
         _lastDisplayWidth = 1024U;
@@ -185,6 +189,10 @@ static void henge_on_vm_exit(int reason) {
 
 - (BOOL)isRunning {
     return _running;
+}
+
+- (BOOL)isStopping {
+    return _stopping;
 }
 
 - (BOOL)isVirgl3DActive {
@@ -730,6 +738,16 @@ static void henge_on_vm_exit(int reason) {
                     enableXhci:(BOOL)enableXhci
                 enableAcpiSpcr:(BOOL)enableAcpiSpcr
                          error:(NSError * _Nullable * _Nullable)error {
+    if (_stopping) {
+        NSString *msg = @"Previous VM is still shutting down; please wait a moment and try again.";
+        _statusText = msg;
+        if (error) {
+            *error = [NSError errorWithDomain:HengeVMErrorDomain
+                                         code:1009
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        return NO;
+    }
     if (_running) {
         return YES;
     }
@@ -1087,23 +1105,27 @@ static void henge_on_vm_exit(int reason) {
 }
 
 - (void)stopGuest {
+    if (_stopping) {
+        return;
+    }
     hengelinux_console_append_line("[bridge] stopGuest requested");
     hengelinux_set_display_presentation_paused(false);
 #if HENGE_HAS_UPSTREAM_ENGINE
     if (_vmCreated) {
         hv_winvm_set_display_layer(nullptr);
         hv_winvm_stop();
-        hv_winvm_flush_disks();
     }
 #endif
     _running = NO;
     _vmCreated = NO;
     _activeRamMiB = 0;
     _activeCpuCount = 4;
+    _hidModifiers = 0;
     _lastDisplayWidth = 1024U;
     _lastDisplayHeight = 768U;
     hengelinux_set_presented_fb_size(0U, 0U);
     hengelinux_reset_guest_hid_bridge_ready();
+    hengelinux_serial_clear();
     if (_guestRam != nullptr && _guestRamBytes > 0) {
         henge_free_ledger_exempt_ram(_guestRam, _guestRamBytes);
         _guestRam = nullptr;
@@ -1113,8 +1135,74 @@ static void henge_on_vm_exit(int reason) {
     hengelinux_console_append_line("[bridge] Guest stopped and RAM released");
 }
 
+- (void)stopGuestWithCompletion:(nullable void (^)(void))completion {
+    if (_stopping) {
+        dispatch_async(_stopQueue, ^{
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) {
+                    completion();
+                }
+            });
+        });
+        return;
+    }
+    BOOL hadVM = _vmCreated;
+    void *ramToFree = _guestRam;
+    size_t ramBytesToFree = _guestRamBytes;
+    if (!hadVM && ramToFree == nullptr) {
+        _running = NO;
+        _hidModifiers = 0;
+        _statusText = @"Stopped";
+        if (completion) {
+            completion();
+        }
+        return;
+    }
+
+    hengelinux_console_append_line("[bridge] stopGuestAsync requested");
+    hengelinux_set_display_presentation_paused(false);
+#if HENGE_HAS_UPSTREAM_ENGINE
+    if (hadVM) {
+        hv_winvm_set_display_layer(nullptr);
+    }
+#endif
+    _running = NO;
+    _stopping = YES;
+    _vmCreated = NO;
+    _activeRamMiB = 0;
+    _activeCpuCount = 4;
+    _hidModifiers = 0;
+    _lastDisplayWidth = 1024U;
+    _lastDisplayHeight = 768U;
+    _guestRam = nullptr;
+    _guestRamBytes = 0;
+    _statusText = @"Stopping VM...";
+    hengelinux_set_presented_fb_size(0U, 0U);
+    hengelinux_reset_guest_hid_bridge_ready();
+
+    dispatch_async(_stopQueue, ^{
+#if HENGE_HAS_UPSTREAM_ENGINE
+        if (hadVM) {
+            hv_winvm_stop();
+        }
+#endif
+        hengelinux_serial_clear();
+        if (ramToFree != nullptr && ramBytesToFree > 0) {
+            henge_free_ledger_exempt_ram(ramToFree, ramBytesToFree);
+        }
+        hengelinux_console_append_line("[bridge] Guest stopped and RAM released");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_stopping = NO;
+            self->_statusText = @"Stopped";
+            if (completion) {
+                completion();
+            }
+        });
+    });
+}
+
 - (void)handleEngineExitReason:(int)reason {
-    if (!_running && !_vmCreated) {
+    if (_stopping || (!_running && !_vmCreated)) {
         return;
     }
 #if HENGE_HAS_UPSTREAM_ENGINE
@@ -1125,8 +1213,9 @@ static void henge_on_vm_exit(int reason) {
     NSString *exitMsg = @"Guest halted";
 #endif
     hengelinux_console_append_line([[NSString stringWithFormat:@"[bridge] Engine exit callback: %@ (code=%d)", exitMsg, reason] UTF8String]);
-    [self stopGuest];
-    _statusText = exitMsg;
+    [self stopGuestWithCompletion:^{
+        self->_statusText = exitMsg;
+    }];
 }
 
 #if HENGE_HAS_UPSTREAM_ENGINE

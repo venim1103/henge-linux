@@ -338,7 +338,7 @@ EOF
 
 $SUDO tee "$MNT_DIR/etc/sddm.conf.d/hengelinux.conf" >/dev/null <<'EOF'
 [Autologin]
-User=arch
+User=linux
 Session=lxqt
 
 [General]
@@ -349,8 +349,11 @@ MinimumVT=2
 ServerArguments=-nolisten tcp vt2
 EOF
 
-$SUDO install -d "$MNT_DIR/etc/modules-load.d" "$MNT_DIR/etc/polkit-1/rules.d" "$MNT_DIR/etc/xdg/lxqt"
+$SUDO install -d "$MNT_DIR/etc/modules-load.d" "$MNT_DIR/etc/polkit-1/rules.d" "$MNT_DIR/etc/xdg/lxqt" "$MNT_DIR/etc/sudoers.d"
 printf 'uinput\n' | $SUDO tee "$MNT_DIR/etc/modules-load.d/uinput.conf" >/dev/null
+
+printf '%%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n' | $SUDO tee "$MNT_DIR/etc/sudoers.d/10-henge-wheel" >/dev/null
+$SUDO chmod 0440 "$MNT_DIR/etc/sudoers.d/10-henge-wheel"
 
 $SUDO tee "$MNT_DIR/etc/xdg/lxqt/session.conf" >/dev/null <<'EOF'
 [General]
@@ -384,24 +387,27 @@ $SUDO chmod 0644 "$MNT_DIR/etc/polkit-1/rules.d/49-henge-power.rules"
 $SUDO tee "$MNT_DIR/usr/local/bin/henge-install-desktop" >/dev/null <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-echo "[henge-linux] Installing LXQt desktop, SDDM, Polkit, and Xorg fbdev/libinput drivers..."
-pacman -Sy --needed --noconfirm lxqt openbox sddm xorg-server xorg-xinit xf86-video-fbdev xf86-input-libinput ttf-dejavu polkit lxqt-policykit
-if ! id -u arch >/dev/null 2>&1; then
-    useradd -m -G wheel,video,input,audio -s /bin/bash arch
-    echo "arch:arch" | chpasswd
-    echo "[henge-linux] Created desktop user 'arch' (password: 'arch')."
+echo "[henge-linux] Installing LXQt desktop, SDDM, sudo, Polkit, and Xorg fbdev/libinput drivers..."
+pacman -Sy --needed --noconfirm sudo lxqt openbox sddm xorg-server xorg-xinit xf86-video-fbdev xf86-input-libinput ttf-dejavu polkit lxqt-policykit
+mkdir -p /etc/sudoers.d
+printf '%%wheel ALL=(ALL:ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/10-henge-wheel
+chmod 0440 /etc/sudoers.d/10-henge-wheel
+if ! id -u linux >/dev/null 2>&1; then
+    useradd -m -G wheel,video,input,audio -s /bin/bash linux
+    echo "linux:linux" | chpasswd
+    echo "[henge-linux] Created desktop/sudo user 'linux' (password: 'linux')."
 else
-    usermod -aG wheel,video,input,audio arch || true
+    usermod -aG wheel,video,input,audio linux || true
 fi
-printf 'exec startlxqt\n' > /home/arch/.xinitrc
-chown arch:arch /home/arch/.xinitrc
+printf 'exec startlxqt\n' > /home/linux/.xinitrc
+chown linux:linux /home/linux/.xinitrc
 modprobe uinput || true
 systemctl set-default graphical.target
 systemctl enable --now polkit || true
 systemctl enable --force --now sddm
 sleep 1
 chvt 2 || true
-echo "[henge-linux] SDDM autologin started on VT2 (user: arch). Press Ctrl+Alt+F1 to return to VT1."
+echo "[henge-linux] SDDM autologin started on VT2 (user: linux). Press Ctrl+Alt+F1 to return to VT1."
 EOF
 $SUDO chmod 0755 "$MNT_DIR/usr/local/bin/henge-install-desktop"
 
@@ -531,6 +537,23 @@ WantedBy=multi-user.target
 EOF
 $SUDO ln -sf /etc/systemd/system/henge-grow-root.service \
     "$MNT_DIR/etc/systemd/system/multi-user.target.wants/henge-grow-root.service"
+
+$SUDO tee "$MNT_DIR/etc/systemd/system/henge-arch-user.service" >/dev/null <<'EOF'
+[Unit]
+Description=Provision default HengeLinux non-root desktop/sudo user (linux)
+Before=display-manager.service sddm.service multi-user.target
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if ! id -u linux >/dev/null 2>&1; then useradd -m -G wheel,video,input,audio -s /bin/bash linux && printf "linux:linux\n" | chpasswd; else usermod -aG wheel,video,input,audio linux || true; fi'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+$SUDO ln -sf /etc/systemd/system/henge-arch-user.service \
+    "$MNT_DIR/etc/systemd/system/multi-user.target.wants/henge-arch-user.service"
 
 $SUDO tee "$MNT_DIR/etc/systemd/system/henge-pacman-keyring.service" >/dev/null <<'EOF'
 [Unit]
