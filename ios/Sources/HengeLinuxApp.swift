@@ -76,6 +76,26 @@ struct HengeLinuxApp: App {
         case information
     }
 
+    private enum ActiveSheet: Identifiable {
+        case safari(IdentifiableURL)
+        case debugConsole
+        case newVM
+        case cidata
+        case downloadGallery
+        case expandDisk
+
+        var id: String {
+            switch self {
+            case .safari(let item): return "safari-\(item.id.uuidString)"
+            case .debugConsole: return "debugConsole"
+            case .newVM: return "newVM"
+            case .cidata: return "cidata"
+            case .downloadGallery: return "downloadGallery"
+            case .expandDisk: return "expandDisk"
+            }
+        }
+    }
+
     @StateObject private var lifecycle = MetalLifecycleGuard()
     @StateObject private var jitClient = SelfDebugJITClient()
     @StateObject private var vmStore = VMStore()
@@ -90,9 +110,8 @@ struct HengeLinuxApp: App {
     @State private var isRunning: Bool = false
     @State private var isPreparingDisk: Bool = false
     @State private var isImportingFile: Bool = false
-    @State private var showDebugConsole: Bool = false
-    @State private var showNewVMSheet: Bool = false
-    @State private var showDownloadGallery: Bool = false
+    @State private var activeSheet: ActiveSheet? = nil
+    @State private var sheetErrorAlert: String? = nil
     @State private var galleryDiskGiB: Int = 16
     @State private var customDownloadURLText: String = ""
     @State private var customDownloadVMName: String = ""
@@ -106,8 +125,6 @@ struct HengeLinuxApp: App {
     @State private var cidataUsername: String = "linux"
     @State private var cidataPassword: String = "linux"
     @State private var cidataHostname: String = "hengelinux"
-    @State private var showCidataSheet: Bool = false
-    @State private var showExpandDiskSheet: Bool = false
     @State private var gpuRecoveryVMName: String? = nil
     @State private var gpuRecoveryVMID: String? = nil
     @State private var expandDiskGiB: Int = 16
@@ -117,7 +134,6 @@ struct HengeLinuxApp: App {
     @State private var bootWarning: String?
     @State private var bootErrorAlert: String?
     @State private var posture: DevicePosture = .singleScreen
-    @State private var safariURL: IdentifiableURL?
     @AppStorage("autoSyncClipboard") private var autoSyncClipboard: Bool = false
     @State private var lastPushedClipboard: String = ""
     @State private var lastPasteboardChangeCount: Int = -1
@@ -180,210 +196,222 @@ struct HengeLinuxApp: App {
                     }
                 }
             }
-            .sheet(item: $safariURL) { item in
-                SafariSheetView(url: item.url)
-                    .ignoresSafeArea()
-            }
-            .sheet(isPresented: $showDebugConsole) {
-                DebugConsoleSheetView()
-            }
-            .sheet(isPresented: $showNewVMSheet) {
-                NavigationStack {
-                    Form {
-                        Section("Machine Identity") {
-                            TextField("VM Name (e.g. Debian 13 ARM64)", text: $newVMName)
-                            Picker("Distribution", selection: $newVMDistroTag) {
-                                ForEach(VMConfig.distroOptions, id: \.tag) { opt in
-                                    Text(opt.label).tag(opt.tag)
+            .sheet(item: $activeSheet, onDismiss: {
+                sheetErrorAlert = nil
+            }) { sheet in
+                Group {
+                    switch sheet {
+                    case .safari(let item):
+                        SafariSheetView(url: item.url)
+                            .ignoresSafeArea()
+                    case .debugConsole:
+                        DebugConsoleSheetView()
+                    case .newVM:
+                        NavigationStack {
+                            Form {
+                                Section("Machine Identity") {
+                                    TextField("VM Name (e.g. Debian 13 ARM64)", text: $newVMName)
+                                    Picker("Distribution", selection: $newVMDistroTag) {
+                                        ForEach(VMConfig.distroOptions, id: \.tag) { opt in
+                                            Text(opt.label).tag(opt.tag)
+                                        }
+                                    }
+                                    .onChange(of: newVMDistroTag) { _, tag in
+                                        newVMCreateBlankDisk = (tag == "linux")
+                                        newVMGenerateCidata = ["debian", "ubuntu", "fedora", "alpine", "opensuse"].contains(tag)
+                                    }
+                                    Text(VMConfig.quickHint(for: newVMDistroTag))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
                                 }
-                            }
-                            .onChange(of: newVMDistroTag) { _, tag in
-                                newVMCreateBlankDisk = (tag == "linux")
-                                newVMGenerateCidata = ["debian", "ubuntu", "fedora", "alpine", "opensuse"].contains(tag)
-                            }
-                            Text(VMConfig.quickHint(for: newVMDistroTag))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Section("Storage & Cloud-Init") {
-                            Toggle("Create Blank Sparse Disk (for Live/Netinstall ISO)", isOn: $newVMCreateBlankDisk)
-                            if newVMCreateBlankDisk {
-                                Stepper("Virtual Disk Size: \(newVMBlankDiskGiB) GiB", value: $newVMBlankDiskGiB, in: 4...64, step: 4)
-                            }
-                            Toggle("Generate Offline CIDATA NoCloud Seed", isOn: $newVMGenerateCidata)
-                            if newVMGenerateCidata {
-                                TextField("Hostname", text: $cidataHostname)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                TextField("Username", text: $cidataUsername)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                                TextField("Password", text: $cidataPassword)
-                                    .textInputAutocapitalization(.never)
-                                    .autocorrectionDisabled()
-                            }
-                        }
-                        Section("Defaults") {
-                            LabeledContent("Guest RAM", value: "\(effectiveRamMiB) MiB")
-                            LabeledContent("vCPUs", value: "\(vmStore.selectedMachine.cpuCount)")
-                            LabeledContent("VirtIO Input", value: "Enabled (Keyboard + Tablet)")
-                            LabeledContent("USB 3.0 xHCI", value: "Disabled (No 90s Linux stall)")
-                        }
-                    }
-                    .navigationTitle("New Linux VM")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") {
-                                showNewVMSheet = false
-                            }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Create") {
-                                do {
-                                    let defaultGpu = ["debian", "ubuntu", "alpine", "fedora", "opensuse"].contains(newVMDistroTag) ? 2 : 0
-                                    let created = try vmStore.createMachine(
-                                        name: newVMName,
-                                        distroTag: newVMDistroTag,
-                                        ramMiB: Int(effectiveRamMiB),
-                                        cpuCount: vmStore.selectedMachine.cpuCount,
-                                        gpuBackend: defaultGpu,
-                                        targetDiskSizeGiB: newVMCreateBlankDisk ? newVMBlankDiskGiB : 16
-                                    )
+                                Section("Storage & Cloud-Init") {
+                                    Toggle("Create Blank Sparse Disk (for Live/Netinstall ISO)", isOn: $newVMCreateBlankDisk)
                                     if newVMCreateBlankDisk {
-                                        try vmStore.createBlankDisk(for: created, sizeGiB: newVMBlankDiskGiB)
+                                        Stepper("Virtual Disk Size: \(newVMBlankDiskGiB) GiB", value: $newVMBlankDiskGiB, in: 4...64, step: 4)
                                     }
+                                    Toggle("Generate Offline CIDATA NoCloud Seed", isOn: $newVMGenerateCidata)
                                     if newVMGenerateCidata {
-                                        _ = try vmStore.generateCidataSeed(
-                                            for: vmStore.selectedMachine,
-                                            hostname: cidataHostname,
-                                            username: cidataUsername,
-                                            password: cidataPassword
-                                        )
+                                        TextField("Hostname", text: $cidataHostname)
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
+                                        TextField("Username", text: $cidataUsername)
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
+                                        TextField("Password", text: $cidataPassword)
+                                            .textInputAutocapitalization(.never)
+                                            .autocorrectionDisabled()
                                     }
-                                    jitClient.refreshFileStatus()
-                                    bootWarning = "Created VM '\(created.name)' in Machines/\(created.id)/."
-                                    newVMName = ""
-                                    showNewVMSheet = false
-                                } catch {
-                                    bootErrorAlert = "Create VM failed: \(error.localizedDescription)"
+                                }
+                                Section("Defaults") {
+                                    LabeledContent("Guest RAM", value: "\(effectiveRamMiB) MiB")
+                                    LabeledContent("vCPUs", value: "\(vmStore.selectedMachine.cpuCount)")
+                                    LabeledContent("VirtIO Input", value: "Enabled (Keyboard + Tablet)")
+                                    LabeledContent("USB 3.0 xHCI", value: "Disabled (No 90s Linux stall)")
+                                }
+                            }
+                            .navigationTitle("New Linux VM")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Cancel") {
+                                        activeSheet = nil
+                                    }
+                                }
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Create") {
+                                        do {
+                                            let defaultGpu = ["debian", "ubuntu", "alpine", "fedora", "opensuse"].contains(newVMDistroTag) ? 2 : 0
+                                            let created = try vmStore.createMachine(
+                                                name: newVMName,
+                                                distroTag: newVMDistroTag,
+                                                ramMiB: Int(effectiveRamMiB),
+                                                cpuCount: vmStore.selectedMachine.cpuCount,
+                                                gpuBackend: defaultGpu,
+                                                targetDiskSizeGiB: newVMCreateBlankDisk ? newVMBlankDiskGiB : 16
+                                            )
+                                            if newVMCreateBlankDisk {
+                                                try vmStore.createBlankDisk(for: created, sizeGiB: newVMBlankDiskGiB)
+                                            }
+                                            if newVMGenerateCidata {
+                                                _ = try vmStore.generateCidataSeed(
+                                                    for: vmStore.selectedMachine,
+                                                    hostname: cidataHostname,
+                                                    username: cidataUsername,
+                                                    password: cidataPassword
+                                                )
+                                            }
+                                            jitClient.refreshFileStatus()
+                                            bootWarning = "Created VM '\(created.name)' in Machines/\(created.id)/."
+                                            newVMName = ""
+                                            activeSheet = nil
+                                        } catch {
+                                            sheetErrorAlert = "Create VM failed: \(error.localizedDescription)"
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-            }
-            .sheet(isPresented: $showCidataSheet) {
-                NavigationStack {
-                    Form {
-                        Section("Cloud-Init NoCloud (FAT16 CIDATA)") {
-                            TextField("Hostname", text: $cidataHostname)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            TextField("Username", text: $cidataUsername)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            TextField("Password", text: $cidataPassword)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            Text("Attaches a 2 MiB FAT16 volume labeled CIDATA (/meta-data, /user-data, /network-config) onto disk1 for Debian, Ubuntu, Fedora, Alpine, and openSUSE cloud images.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                    case .cidata:
+                        NavigationStack {
+                            Form {
+                                Section("Cloud-Init NoCloud (FAT16 CIDATA)") {
+                                    TextField("Hostname", text: $cidataHostname)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    TextField("Username", text: $cidataUsername)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    TextField("Password", text: $cidataPassword)
+                                        .textInputAutocapitalization(.never)
+                                        .autocorrectionDisabled()
+                                    Text("Attaches a 2 MiB FAT16 volume labeled CIDATA (/meta-data, /user-data, /network-config) onto disk1 for Debian, Ubuntu, Fedora, Alpine, and openSUSE cloud images.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .navigationTitle("Generate CIDATA Seed")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Cancel") { activeSheet = nil }
+                                }
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Generate") {
+                                        do {
+                                            let url = try vmStore.generateCidataSeed(
+                                                for: vmStore.selectedMachine,
+                                                hostname: cidataHostname,
+                                                username: cidataUsername,
+                                                password: cidataPassword
+                                            )
+                                            jitClient.refreshFileStatus()
+                                            bootWarning = "Generated \(url.lastPathComponent) (CIDATA FAT16) for \(vmStore.selectedMachine.name)."
+                                            activeSheet = nil
+                                        } catch {
+                                            sheetErrorAlert = "CIDATA generation failed: \(error.localizedDescription)"
+                                        }
+                                    }
+                                }
+                            }
                         }
-                    }
-                    .navigationTitle("Generate CIDATA Seed")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { showCidataSheet = false }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Generate") {
-                                do {
-                                    let url = try vmStore.generateCidataSeed(
-                                        for: vmStore.selectedMachine,
-                                        hostname: cidataHostname,
-                                        username: cidataUsername,
-                                        password: cidataPassword
+                    case .downloadGallery:
+                        distroDownloadGallerySheet
+                    case .expandDisk:
+                        let vm = vmStore.selectedMachine
+                        let currentBytes = vmStore.primaryDiskVirtualSizeBytes(for: vm)
+                        let currentGiB = Int(currentBytes >> 30)
+                        let minSelectableGiB = max(8, currentGiB)
+                        NavigationStack {
+                            Form {
+                                Section("Virtual Disk Size (\(vm.name))") {
+                                    LabeledContent("Current Virtual Size") {
+                                        if currentBytes > 0 {
+                                            Text(String(format: "%.2f GiB", Double(currentBytes) / Double(1 << 30)))
+                                                .monospacedDigit()
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            Text("Archive (unpacks on boot)")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Stepper(
+                                        "Target Size: \(max(expandDiskGiB, minSelectableGiB)) GiB",
+                                        value: $expandDiskGiB,
+                                        in: minSelectableGiB...128,
+                                        step: 4
                                     )
-                                    jitClient.refreshFileStatus()
-                                    bootWarning = "Generated \(url.lastPathComponent) (CIDATA FAT16) for \(vmStore.selectedMachine.name)."
-                                    showCidataSheet = false
-                                } catch {
-                                    bootErrorAlert = "CIDATA generation failed: \(error.localizedDescription)"
+                                    HStack(spacing: 8) {
+                                        ForEach([8, 16, 32, 64], id: \.self) { preset in
+                                            Button("\(preset)G") {
+                                                expandDiskGiB = max(preset, minSelectableGiB)
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.small)
+                                            .disabled(preset < minSelectableGiB)
+                                        }
+                                    }
+                                    Text("APFS sparse expansion extends the virtual disk immediately using near-zero host storage until Linux writes data. On next boot, henge-grow-root (or cloud-init) automatically grows the GPT partition and root filesystem. Shrinking is disabled for safety.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .navigationTitle("Expand Virtual Disk")
+                            .navigationBarTitleDisplayMode(.inline)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Cancel") { activeSheet = nil }
+                                }
+                                ToolbarItem(placement: .confirmationAction) {
+                                    Button("Expand") {
+                                        do {
+                                            let chosen = max(expandDiskGiB, minSelectableGiB)
+                                            let result = try vmStore.expandPrimaryDisk(for: vm, targetGiB: chosen)
+                                            jitClient.refreshFileStatus()
+                                            let gib = Double(result.finalBytes) / Double(1 << 30)
+                                            if result.appliedImmediately {
+                                                bootWarning = String(format: "Expanded %@ virtual disk to %.1f GiB. Boot Linux to auto-grow the root filesystem.", vm.name, gib)
+                                            } else {
+                                                bootWarning = String(format: "Scheduled %@ virtual disk expansion to %.0f GiB on first boot.", vm.name, gib)
+                                            }
+                                            activeSheet = nil
+                                        } catch {
+                                            sheetErrorAlert = "Disk expansion failed: \(error.localizedDescription)"
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
-            .sheet(isPresented: $showDownloadGallery) {
-                distroDownloadGallerySheet
-            }
-            .sheet(isPresented: $showExpandDiskSheet) {
-                let vm = vmStore.selectedMachine
-                let currentBytes = vmStore.primaryDiskVirtualSizeBytes(for: vm)
-                let currentGiB = Int(currentBytes >> 30)
-                let minSelectableGiB = max(8, currentGiB)
-                NavigationStack {
-                    Form {
-                        Section("Virtual Disk Size (\(vm.name))") {
-                            LabeledContent("Current Virtual Size") {
-                                if currentBytes > 0 {
-                                    Text(String(format: "%.2f GiB", Double(currentBytes) / Double(1 << 30)))
-                                        .monospacedDigit()
-                                        .foregroundStyle(.secondary)
-                                } else {
-                                    Text("Archive (unpacks on boot)")
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            Stepper(
-                                "Target Size: \(max(expandDiskGiB, minSelectableGiB)) GiB",
-                                value: $expandDiskGiB,
-                                in: minSelectableGiB...128,
-                                step: 4
-                            )
-                            HStack(spacing: 8) {
-                                ForEach([8, 16, 32, 64], id: \.self) { preset in
-                                    Button("\(preset)G") {
-                                        expandDiskGiB = max(preset, minSelectableGiB)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .disabled(preset < minSelectableGiB)
-                                }
-                            }
-                            Text("APFS sparse expansion extends the virtual disk immediately using near-zero host storage until Linux writes data. On next boot, henge-grow-root (or cloud-init) automatically grows the GPT partition and root filesystem. Shrinking is disabled for safety.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                .alert("Error", isPresented: Binding(
+                    get: { sheetErrorAlert != nil },
+                    set: { if !$0 { sheetErrorAlert = nil } }
+                )) {
+                    Button("OK", role: .cancel) {
+                        sheetErrorAlert = nil
                     }
-                    .navigationTitle("Expand Virtual Disk")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Cancel") { showExpandDiskSheet = false }
-                        }
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Expand") {
-                                do {
-                                    let chosen = max(expandDiskGiB, minSelectableGiB)
-                                    let result = try vmStore.expandPrimaryDisk(for: vm, targetGiB: chosen)
-                                    jitClient.refreshFileStatus()
-                                    let gib = Double(result.finalBytes) / Double(1 << 30)
-                                    if result.appliedImmediately {
-                                        bootWarning = String(format: "Expanded %@ virtual disk to %.1f GiB. Boot Linux to auto-grow the root filesystem.", vm.name, gib)
-                                    } else {
-                                        bootWarning = String(format: "Scheduled %@ virtual disk expansion to %.0f GiB on first boot.", vm.name, gib)
-                                    }
-                                    showExpandDiskSheet = false
-                                } catch {
-                                    bootErrorAlert = "Disk expansion failed: \(error.localizedDescription)"
-                                }
-                            }
-                        }
-                    }
+                } message: {
+                    Text(sheetErrorAlert ?? "")
                 }
             }
             .onReceive(bridgePollTimer) { _ in
@@ -392,7 +420,9 @@ struct HengeLinuxApp: App {
                     UserDefaults.standard.set(false, forKey: "hengeGpuInitInProgress")
                     UserDefaults.standard.removeObject(forKey: "hengeGpuInitMachineID")
                     isRunning = false
-                    safariURL = nil
+                    if case .safari = activeSheet {
+                        activeSheet = nil
+                    }
                     jitClient.prepareForReboot()
                     memoryRefreshTick &+= 1
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
@@ -405,10 +435,12 @@ struct HengeLinuxApp: App {
                    let scheme = url.scheme?.lowercased(),
                    (scheme == "http" || scheme == "https"),
                    url.host != nil {
-                    safariURL = IdentifiableURL(url: url)
+                    activeSheet = .safari(IdentifiableURL(url: url))
                 }
                 if HengeVMBridge.shared.takePendingOAuthDone() {
-                    safariURL = nil
+                    if case .safari = activeSheet {
+                        activeSheet = nil
+                    }
                 }
                 if let guestClip = HengeVMBridge.shared.takeGuestClipboard(), !guestClip.isEmpty {
                     lastPushedClipboard = guestClip
@@ -425,6 +457,7 @@ struct HengeLinuxApp: App {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
+                downloader.handleAppDidEnterBackground()
                 guard isRunning else { return }
                 var bgTaskID: UIBackgroundTaskIdentifier = .invalid
                 bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "HengeDiskFlush") {
@@ -440,6 +473,7 @@ struct HengeLinuxApp: App {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                downloader.handleAppDidBecomeActive()
                 jitClient.refreshFileStatus()
                 memoryRefreshTick &+= 1
                 if !isRunning {
@@ -776,7 +810,7 @@ struct HengeLinuxApp: App {
                                 gpuRecoveryVMID = nil
                             },
                             onViewLogs: {
-                                showDebugConsole = true
+                                activeSheet = .debugConsole
                             },
                             onDismiss: {
                                 gpuRecoveryVMName = nil
@@ -989,7 +1023,7 @@ struct HengeLinuxApp: App {
                     activeDownloadRow
 
                     Button {
-                        showNewVMSheet = true
+                        activeSheet = .newVM
                     } label: {
                         HStack(spacing: 12) {
                             ActionIconBadge(systemName: "plus", color: .green)
@@ -1006,7 +1040,7 @@ struct HengeLinuxApp: App {
                     .buttonStyle(.plain)
 
                     Button {
-                        showDownloadGallery = true
+                        activeSheet = .downloadGallery
                     } label: {
                         HStack(spacing: 12) {
                             ActionIconBadge(systemName: "arrow.down.circle.fill", color: .blue)
@@ -1410,7 +1444,7 @@ struct HengeLinuxApp: App {
                         let currentGiB = Int(vmStore.primaryDiskVirtualSizeBytes(for: activeVM) >> 30)
                         expandDiskGiB = max(16, max(currentGiB + 8, activeVM.targetDiskSizeGiB ?? 16))
                         if expandDiskGiB > 128 { expandDiskGiB = 128 }
-                        showExpandDiskSheet = true
+                        activeSheet = .expandDisk
                     } label: {
                         HStack(spacing: 12) {
                             ActionIconBadge(systemName: "arrow.up.left.and.arrow.down.right", color: .indigo)
@@ -1458,7 +1492,7 @@ struct HengeLinuxApp: App {
                     .buttonStyle(.plain)
 
                     Button {
-                        showCidataSheet = true
+                        activeSheet = .cidata
                     } label: {
                         HStack(spacing: 12) {
                             ActionIconBadge(systemName: "externaldrive.badge.plus", color: .orange)
@@ -1481,6 +1515,15 @@ struct HengeLinuxApp: App {
                 }
             }
             .navigationTitle("Images & Disks")
+        }
+    }
+
+    private func presentDownloadError(_ message: String) {
+        downloader.reportError(message)
+        if case .downloadGallery = activeSheet {
+            sheetErrorAlert = message
+        } else if activeSheet == nil {
+            bootErrorAlert = message
         }
     }
 
@@ -1537,7 +1580,7 @@ struct HengeLinuxApp: App {
                             } catch is CancellationError {
                                 bootWarning = "Firmware download canceled."
                             } catch {
-                                bootErrorAlert = "Firmware download failed: \(error.localizedDescription)"
+                                presentDownloadError("Firmware download failed: \(error.localizedDescription)")
                             }
                         }
                     } label: {
@@ -1596,11 +1639,13 @@ struct HengeLinuxApp: App {
                                         } else {
                                             bootWarning = "Ready: \(created.name) downloaded. Tap Boot!"
                                         }
-                                        showDownloadGallery = false
+                                        if case .downloadGallery = activeSheet {
+                                            activeSheet = nil
+                                        }
                                     } catch is CancellationError {
                                         bootWarning = "Canceled downloading \(item.name)."
                                     } catch {
-                                        bootErrorAlert = "Download failed: \(error.localizedDescription)"
+                                        presentDownloadError("Download failed: \(error.localizedDescription)")
                                     }
                                 }
                             } label: {
@@ -1629,7 +1674,7 @@ struct HengeLinuxApp: App {
                     Button {
                         let trimmed = customDownloadURLText.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard let url = URL(string: trimmed) else {
-                            bootErrorAlert = "Please enter a valid http:// or https:// image URL."
+                            presentDownloadError("Please enter a valid http:// or https:// image URL.")
                             return
                         }
                         Task {
@@ -1650,11 +1695,13 @@ struct HengeLinuxApp: App {
                                 bootWarning = "Downloaded custom image into '\(created.name)'. Tap Boot!"
                                 customDownloadURLText = ""
                                 customDownloadVMName = ""
-                                showDownloadGallery = false
+                                if case .downloadGallery = activeSheet {
+                                    activeSheet = nil
+                                }
                             } catch is CancellationError {
                                 bootWarning = "Custom image download canceled."
                             } catch {
-                                bootErrorAlert = "Custom download failed: \(error.localizedDescription)"
+                                presentDownloadError("Custom download failed: \(error.localizedDescription)")
                             }
                         }
                     } label: {
@@ -1669,7 +1716,7 @@ struct HengeLinuxApp: App {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") {
-                        showDownloadGallery = false
+                        activeSheet = nil
                     }
                 }
             }
@@ -1734,7 +1781,7 @@ struct HengeLinuxApp: App {
 
                 Section("Diagnostics & Actions") {
                     Button {
-                        showDebugConsole = true
+                        activeSheet = .debugConsole
                     } label: {
                         HStack(spacing: 12) {
                             ActionIconBadge(systemName: "terminal.fill", color: .blue)
