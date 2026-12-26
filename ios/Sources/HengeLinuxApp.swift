@@ -1520,9 +1520,9 @@ struct HengeLinuxApp: App {
 
     private func presentDownloadError(_ message: String) {
         downloader.reportError(message)
-        if case .downloadGallery = activeSheet {
+        if activeSheet != nil {
             sheetErrorAlert = message
-        } else if activeSheet == nil {
+        } else {
             bootErrorAlert = message
         }
     }
