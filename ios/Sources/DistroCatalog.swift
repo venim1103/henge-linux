@@ -529,6 +529,9 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
             activeTaskID = nil
             pendingResumeData = nil
             didStartFromResumeData = false
+            bytesDownloaded = 0
+            bytesExpected = 0
+            progressFraction = 0.0
             statusMessage = "Restarting download from start..."
             startOrResumeTask()
             return
@@ -540,6 +543,7 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         guard isDownloading, taskID == activeTaskID else {
             return
         }
+        let startedFromResume = didStartFromResumeData
         activeTask = nil
         activeTaskID = nil
         if let resumeData, !resumeData.isEmpty {
@@ -549,6 +553,23 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         let hasResume = (pendingResumeData != nil)
         let isTransient = isTransientNetworkError(error)
         let nsErr = error as NSError
+
+        if startedFromResume && !hasResume && !isTransient {
+            pendingResumeData = nil
+            didStartFromResumeData = false
+            bytesDownloaded = 0
+            bytesExpected = 0
+            progressFraction = 0.0
+            if appNotActive {
+                waitingForForegroundResume = true
+                statusMessage = "Paused in background — will resume on return"
+                endBackgroundTaskIfNeeded()
+            } else {
+                statusMessage = "Restarting download from start..."
+                startOrResumeTask()
+            }
+            return
+        }
 
         if appNotActive && (isTransient || hasResume || (nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled)) {
             waitingForForegroundResume = true
