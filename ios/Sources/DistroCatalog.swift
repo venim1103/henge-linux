@@ -134,6 +134,7 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
     private var transientRetryCount: Int = 0
     private let maxTransientRetries: Int = 5
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var activeWorkflowDepth: Int = 0
 
     var progressLabel: String {
         let dlMiB = Double(bytesDownloaded) / (1024.0 * 1024.0)
@@ -160,7 +161,7 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
     }
 
     func handleAppDidEnterBackground() {
-        guard isDownloading else { return }
+        guard isDownloading || activeWorkflowDepth > 0 else { return }
         beginBackgroundTaskIfNeeded()
     }
 
@@ -234,6 +235,9 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         waitingForForegroundResume = false
         isPausingForBackground = false
         transientRetryCount = 0
+        if UIApplication.shared.applicationState != .active {
+            beginBackgroundTaskIfNeeded()
+        }
 
         defer {
             cleanupAfterDownload()
@@ -245,20 +249,36 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         }
     }
 
+    private func withDownloadWorkflow<T>(_ body: () async throws -> T) async rethrows -> T {
+        activeWorkflowDepth += 1
+        if UIApplication.shared.applicationState != .active {
+            beginBackgroundTaskIfNeeded()
+        }
+        defer {
+            activeWorkflowDepth = max(0, activeWorkflowDepth - 1)
+            if activeWorkflowDepth == 0 && !isDownloading {
+                endBackgroundTaskIfNeeded()
+            }
+        }
+        return try await body()
+    }
+
     func downloadSharedFirmware(into vmStore: VMStore) async throws {
-        let codeTmp = try await downloadFile(
-            from: DistroCatalogItem.firmwareCodeURL,
-            title: "UEFI Firmware (code.fd)"
-        )
-        defer { try? FileManager.default.removeItem(at: codeTmp) }
+        try await withDownloadWorkflow {
+            let codeTmp = try await downloadFile(
+                from: DistroCatalogItem.firmwareCodeURL,
+                title: "UEFI Firmware (code.fd)"
+            )
+            defer { try? FileManager.default.removeItem(at: codeTmp) }
 
-        let varsTmp = try await downloadFile(
-            from: DistroCatalogItem.firmwareVarsURL,
-            title: "UEFI NVRAM Template (vars.fd)"
-        )
-        defer { try? FileManager.default.removeItem(at: varsTmp) }
+            let varsTmp = try await downloadFile(
+                from: DistroCatalogItem.firmwareVarsURL,
+                title: "UEFI NVRAM Template (vars.fd)"
+            )
+            defer { try? FileManager.default.removeItem(at: varsTmp) }
 
-        try vmStore.installSharedFirmware(codeTempURL: codeTmp, varsTempURL: varsTmp)
+            try vmStore.installSharedFirmware(codeTempURL: codeTmp, varsTempURL: varsTmp)
+        }
     }
 
     func downloadAndProvision(
@@ -270,43 +290,45 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         username: String,
         password: String
     ) async throws -> VMConfig {
-        if !vmStore.hasSharedFirmware {
-            try await downloadSharedFirmware(into: vmStore)
-        }
-
-        let stagedURL = try await downloadFile(from: item.downloadURL, title: item.name)
-        defer { try? FileManager.default.removeItem(at: stagedURL) }
-
-        let targetGiB = max(diskGiB, item.recommendedDiskGiB)
-        let vm = try vmStore.createMachine(
-            name: item.name,
-            distroTag: item.distroTag,
-            ramMiB: ramMiB,
-            cpuCount: cpuCount,
-            gpuBackend: item.recommendedGpuBackend,
-            targetDiskSizeGiB: targetGiB
-        )
-
-        do {
-            _ = try vmStore.importStagedGuestFile(
-                from: stagedURL,
-                originalFileName: item.fileName,
-                into: vm
-            )
-            if item.needsCidata {
-                let latestVM = vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
-                let hostSlug = item.distroTag == "linux" ? "hengelinux" : "\(item.distroTag)-ios"
-                _ = try vmStore.generateCidataSeed(
-                    for: latestVM,
-                    hostname: hostSlug,
-                    username: username,
-                    password: password
-                )
+        try await withDownloadWorkflow {
+            if !vmStore.hasSharedFirmware {
+                try await downloadSharedFirmware(into: vmStore)
             }
-            return vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
-        } catch {
-            try? vmStore.deleteMachine(id: vm.id)
-            throw error
+
+            let stagedURL = try await downloadFile(from: item.downloadURL, title: item.name)
+            defer { try? FileManager.default.removeItem(at: stagedURL) }
+
+            let targetGiB = max(diskGiB, item.recommendedDiskGiB)
+            let vm = try vmStore.createMachine(
+                name: item.name,
+                distroTag: item.distroTag,
+                ramMiB: ramMiB,
+                cpuCount: cpuCount,
+                gpuBackend: item.recommendedGpuBackend,
+                targetDiskSizeGiB: targetGiB
+            )
+
+            do {
+                _ = try vmStore.importStagedGuestFile(
+                    from: stagedURL,
+                    originalFileName: item.fileName,
+                    into: vm
+                )
+                if item.needsCidata {
+                    let latestVM = vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
+                    let hostSlug = item.distroTag == "linux" ? "hengelinux" : "\(item.distroTag)-ios"
+                    _ = try vmStore.generateCidataSeed(
+                        for: latestVM,
+                        hostname: hostSlug,
+                        username: username,
+                        password: password
+                    )
+                }
+                return vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
+            } catch {
+                try? vmStore.deleteMachine(id: vm.id)
+                throw error
+            }
         }
     }
 
@@ -322,47 +344,49 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         username: String,
         password: String
     ) async throws -> VMConfig {
-        if !vmStore.hasSharedFirmware {
-            try await downloadSharedFirmware(into: vmStore)
-        }
-
-        let rawFileName = url.lastPathComponent.isEmpty ? "disk0.qcow2" : url.lastPathComponent
-        let displayTitle = vmName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? rawFileName : vmName
-        let stagedURL = try await downloadFile(from: url, title: displayTitle)
-        defer { try? FileManager.default.removeItem(at: stagedURL) }
-
-        let vm = try vmStore.createMachine(
-            name: displayTitle,
-            distroTag: distroTag,
-            ramMiB: ramMiB,
-            cpuCount: cpuCount,
-            gpuBackend: ["debian", "ubuntu", "alpine", "fedora", "opensuse"].contains(distroTag) ? 2 : 0,
-            targetDiskSizeGiB: max(diskGiB, 8)
-        )
-
-        do {
-            if rawFileName.lowercased().hasSuffix(".iso") {
-                try vmStore.createBlankDisk(for: vm, sizeGiB: max(diskGiB, 16))
+        try await withDownloadWorkflow {
+            if !vmStore.hasSharedFirmware {
+                try await downloadSharedFirmware(into: vmStore)
             }
-            let currentVM = vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
-            _ = try vmStore.importStagedGuestFile(
-                from: stagedURL,
-                originalFileName: rawFileName,
-                into: currentVM
+
+            let rawFileName = url.lastPathComponent.isEmpty ? "disk0.qcow2" : url.lastPathComponent
+            let displayTitle = vmName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? rawFileName : vmName
+            let stagedURL = try await downloadFile(from: url, title: displayTitle)
+            defer { try? FileManager.default.removeItem(at: stagedURL) }
+
+            let vm = try vmStore.createMachine(
+                name: displayTitle,
+                distroTag: distroTag,
+                ramMiB: ramMiB,
+                cpuCount: cpuCount,
+                gpuBackend: ["debian", "ubuntu", "alpine", "fedora", "opensuse"].contains(distroTag) ? 2 : 0,
+                targetDiskSizeGiB: max(diskGiB, 8)
             )
-            if generateCidata && !rawFileName.lowercased().hasSuffix(".iso") {
-                let latestVM = vmStore.machines.first(where: { $0.id == vm.id }) ?? currentVM
-                _ = try vmStore.generateCidataSeed(
-                    for: latestVM,
-                    hostname: "\(distroTag)-ios",
-                    username: username,
-                    password: password
+
+            do {
+                if rawFileName.lowercased().hasSuffix(".iso") {
+                    try vmStore.createBlankDisk(for: vm, sizeGiB: max(diskGiB, 16))
+                }
+                let currentVM = vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
+                _ = try vmStore.importStagedGuestFile(
+                    from: stagedURL,
+                    originalFileName: rawFileName,
+                    into: currentVM
                 )
+                if generateCidata && !rawFileName.lowercased().hasSuffix(".iso") {
+                    let latestVM = vmStore.machines.first(where: { $0.id == vm.id }) ?? currentVM
+                    _ = try vmStore.generateCidataSeed(
+                        for: latestVM,
+                        hostname: "\(distroTag)-ios",
+                        username: username,
+                        password: password
+                    )
+                }
+                return vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
+            } catch {
+                try? vmStore.deleteMachine(id: vm.id)
+                throw error
             }
-            return vmStore.machines.first(where: { $0.id == vm.id }) ?? vm
-        } catch {
-            try? vmStore.deleteMachine(id: vm.id)
-            throw error
         }
     }
 
@@ -380,7 +404,9 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         statusMessage = nil
         isDownloading = false
         activeTitle = ""
-        endBackgroundTaskIfNeeded()
+        if activeWorkflowDepth == 0 {
+            endBackgroundTaskIfNeeded()
+        }
     }
 
     private func beginBackgroundTaskIfNeeded() {
@@ -438,6 +464,14 @@ final class DistroDownloadManager: NSObject, ObservableObject, URLSessionDownloa
         }
         retryTask?.cancel()
         retryTask = nil
+        if UIApplication.shared.applicationState != .active {
+            beginBackgroundTaskIfNeeded()
+            if UIApplication.shared.applicationState == .background && backgroundTaskID == .invalid {
+                waitingForForegroundResume = true
+                statusMessage = "Paused in background — will resume on return"
+                return
+            }
+        }
         let task: URLSessionDownloadTask
         if let resumeData = pendingResumeData, !resumeData.isEmpty {
             pendingResumeData = nil
