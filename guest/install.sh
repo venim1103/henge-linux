@@ -604,6 +604,11 @@ elif command -v apk >/dev/null 2>&1; then
         apk add lxqt-wayland-session 2>/dev/null || true
     fi
     setup-devd udev >/dev/null 2>&1 || true
+    mkdir -p /etc/sddm.conf.d
+    cat <<'SDEOF' > /etc/sddm.conf.d/10-henge-software.conf
+[General]
+GreeterEnvironment=QT_QUICK_BACKEND=software,QML_DISABLE_DISK_CACHE=1
+SDEOF
     rc-update add dbus default >/dev/null 2>&1 || true
     rc-update add elogind default >/dev/null 2>&1 || true
     rc-update add polkit default >/dev/null 2>&1 || true
@@ -1079,7 +1084,7 @@ fi
 
 if [ "$HAS_VIRGL" -eq 1 ]; then
     write_wlr_env "gles2" "$VIRTIO_CARD"
-    if [ -d /etc/X11 ]; then
+    if [ -d /etc/X11 ] || command -v Xorg >/dev/null 2>&1; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
         if [ -n "$VIRTIO_CARD" ]; then
@@ -1107,7 +1112,7 @@ XEOF
     fi
 elif [ -n "$VIRTIO_CARD" ]; then
     write_wlr_env "pixman" "$VIRTIO_CARD"
-    if [ -d /etc/X11 ]; then
+    if [ -d /etc/X11 ] || command -v Xorg >/dev/null 2>&1; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
         cat <<XEOF > /etc/X11/xorg.conf.d/20-henge-kms.conf
@@ -1125,7 +1130,7 @@ XEOF
     fi
 elif [ -e /dev/dri/card0 ]; then
     write_wlr_env "pixman" ""
-    if [ -d /etc/X11 ]; then
+    if [ -d /etc/X11 ] || command -v Xorg >/dev/null 2>&1; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
         cat <<'XEOF' > /etc/X11/xorg.conf.d/20-henge-kms.conf
@@ -1138,7 +1143,7 @@ XEOF
     fi
 elif [ -e /dev/fb0 ]; then
     rm -f /etc/profile.d/henge-gpu.sh /etc/xdg/labwc/environment /etc/environment.d/90-henge-gpu.conf
-    if [ -d /etc/X11 ]; then
+    if [ -d /etc/X11 ] || command -v Xorg >/dev/null 2>&1; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/20-henge-kms.conf
         HAS_FBDEV_DRV=0

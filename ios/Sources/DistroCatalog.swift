@@ -71,13 +71,13 @@ struct DistroCatalogItem: Identifiable, Hashable, Sendable {
             needsCidata: true
         ),
         DistroCatalogItem(
-            id: "alpine-323-cloud",
-            name: "Alpine Linux 3.23 ARM64",
-            subtitle: "Ultra-lightweight musl + OpenRC UEFI QCOW2 · VirtIO-GPU KMS · fast boot",
+            id: "alpine-324-cloud",
+            name: "Alpine Linux 3.24 ARM64",
+            subtitle: "Ultra-lightweight musl + OpenRC UEFI QCOW2 · VirtIO-GPU KMS & Venus Vulkan · fast boot",
             distroTag: "alpine",
-            downloadURL: URL(string: "https://dl-cdn.alpinelinux.org/alpine/v3.23/releases/cloud/alpine-3.23.6-aarch64-uefi-cloudinit-r0.qcow2")!,
-            fileName: "alpine-3.23.6-aarch64-uefi-cloudinit-r0.qcow2",
-            approxSizeLabel: "~237 MiB",
+            downloadURL: URL(string: "https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-aarch64-cloudinit-r0.qcow2")!,
+            fileName: "alpine-3.24.4-aarch64-cloudinit-r0.qcow2",
+            approxSizeLabel: "~183 MiB",
             recommendedDiskGiB: 8,
             recommendedGpuBackend: 2,
             needsCidata: true
