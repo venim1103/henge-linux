@@ -939,12 +939,59 @@ static int cmd_clipboard(int argc, char **argv) {
     return 2;
 }
 
+/* =========================================================================
+ * Subcommand 4: has-virgl (VirtIO-GPU DRM capset probe for Xorg/wlroots)
+ * ========================================================================= */
+
+struct henge_drm_virtgpu_getparam {
+    uint64_t param;
+    uint64_t value;
+};
+
+#define HENGE_DRM_IOCTL_VIRTGPU_GETPARAM _IOWR('d', 0x43, struct henge_drm_virtgpu_getparam)
+#define HENGE_VIRTGPU_PARAM_3D_FEATURES          1ULL
+#define HENGE_VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS 7ULL
+#define HENGE_VIRTGPU_CAPSET_VIRGL_MASK          ((1ULL << 1) | (1ULL << 2))
+
+static int cmd_has_virgl(int argc, char **argv) {
+    const char *node = (argc >= 2 && argv[1] != NULL && argv[1][0] != '\0')
+        ? argv[1]
+        : "/dev/dri/renderD128";
+    int fd = open(node, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        fd = open(node, O_RDONLY | O_CLOEXEC);
+    }
+    if (fd < 0) {
+        return 1;
+    }
+
+    uint64_t capset_mask = 0ULL;
+    struct henge_drm_virtgpu_getparam gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.param = HENGE_VIRTGPU_PARAM_SUPPORTED_CAPSET_IDS;
+    gp.value = (uint64_t)(uintptr_t)&capset_mask;
+    if (ioctl(fd, HENGE_DRM_IOCTL_VIRTGPU_GETPARAM, &gp) == 0) {
+        close(fd);
+        return (capset_mask & HENGE_VIRTGPU_CAPSET_VIRGL_MASK) != 0ULL ? 0 : 1;
+    }
+
+    /* Older kernels without PARAM_SUPPORTED_CAPSET_IDs (pre-context_init) only had VirGL 3D. */
+    uint64_t has_3d = 0ULL;
+    memset(&gp, 0, sizeof(gp));
+    gp.param = HENGE_VIRTGPU_PARAM_3D_FEATURES;
+    gp.value = (uint64_t)(uintptr_t)&has_3d;
+    int rc = ioctl(fd, HENGE_DRM_IOCTL_VIRTGPU_GETPARAM, &gp);
+    close(fd);
+    return (rc == 0 && has_3d != 0ULL) ? 0 : 1;
+}
+
 static void print_usage(void) {
     printf("henge-guest-agent %s — HengeLinux portable guest additions\n"
            "Usage:\n"
            "  henge-guest-agent dual-console          PL011 <-> tty1 mirror + OSC 9999 uinput HID\n"
            "  henge-guest-agent xdg-open <url>        Open HTTP(S) URL in iOS SafariSheet\n"
            "  henge-guest-agent clipboard <get|set|watch>\n"
+           "  henge-guest-agent has-virgl [drm_node]  Exit 0 if VirtIO-GPU exposes VirGL capsets\n"
            "  henge-guest-agent --version\n",
            HENGE_AGENT_VERSION);
 }
@@ -983,6 +1030,9 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[1], "clipboard") == 0) {
         return cmd_clipboard(argc - 1, argv + 1);
+    }
+    if (strcmp(argv[1], "has-virgl") == 0) {
+        return cmd_has_virgl(argc - 1, argv + 1);
     }
 
     fprintf(stderr, "henge-guest-agent: unknown subcommand '%s'\n", argv[1]);

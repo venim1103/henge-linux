@@ -1284,6 +1284,60 @@ def patch_virgl(virgl_root: Path) -> None:
             virgl_c.write_text(vc, encoding="utf-8")
             print(f"[gpu-patch] {virgl_c}: wired direct in-process Venus (vkr_renderer) & host_mem_ptr blob map")
 
+    # 13. Mesa 25.2 compatibility shim (src/venus/vkr_physical_device.c):
+    #     Mesa 25.2.x (e.g. Ubuntu 24.04) filters out Venus physical devices that do not
+    #     advertise VK_KHR_external_memory_fd, whereas Apple MoltenVK/KosmicKrisp share
+    #     host-visible blobs in-process via HENGE_HOST_MEM_BLOB without Linux FDs.
+    #     Advertise VK_KHR_external_memory_fd to the guest while keeping
+    #     physical_dev->KHR_external_memory_fd == false internally so virglrenderer keeps
+    #     using HENGE_HOST_MEM_BLOB; host/henge_virgl_worker.c strips the synthetic extension
+    #     and FD handle bits before forwarding to MoltenVK/KosmicKrisp.
+    vkr_pd_c = virgl_root / "src/venus/vkr_physical_device.c"
+    if vkr_pd_c.is_file():
+        pdc = vkr_pd_c.read_text(encoding="utf-8")
+        if "HENGE_MESA25_EXT_MEM_FD" not in pdc:
+            pd_hdr = (
+                "/* HENGE_MESA25_EXT_MEM_FD */\n"
+                "#if defined(__APPLE__)\n"
+                "#include <TargetConditionals.h>\n"
+                "#if TARGET_OS_IPHONE\n"
+                "extern void henge_venus_set_synthetic_ext_mem_fd(bool enabled);\n"
+                "#endif\n"
+                "#endif\n"
+            )
+            old_pd_tail = (
+                "   physical_dev->extensions = realloc(exts, sizeof(*exts) * advertised_count);\n"
+                "   physical_dev->extension_count = advertised_count;"
+            )
+            new_pd_tail = (
+                "#if defined(__APPLE__) && TARGET_OS_IPHONE\n"
+                "   /* HENGE_MESA25_EXT_MEM_FD: satisfy Mesa 25.2 guest physical-device check */\n"
+                "   if (!physical_dev->KHR_external_memory_fd) {\n"
+                "      VkExtensionProperties *grown =\n"
+                "         realloc(exts, sizeof(*exts) * (advertised_count + 1));\n"
+                "      if (grown) {\n"
+                "         exts = grown;\n"
+                "         memset(&exts[advertised_count], 0, sizeof(exts[advertised_count]));\n"
+                "         strncpy(exts[advertised_count].extensionName,\n"
+                "                 VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,\n"
+                "                 sizeof(exts[advertised_count].extensionName) - 1);\n"
+                "         exts[advertised_count].specVersion = 1;\n"
+                "         advertised_count++;\n"
+                "         henge_venus_set_synthetic_ext_mem_fd(true);\n"
+                "      }\n"
+                "   } else {\n"
+                "      henge_venus_set_synthetic_ext_mem_fd(false);\n"
+                "   }\n"
+                "#endif\n"
+                "   physical_dev->extensions = realloc(exts, sizeof(*exts) * advertised_count);\n"
+                "   physical_dev->extension_count = advertised_count;"
+            )
+            if old_pd_tail not in pdc:
+                raise RuntimeError(f"Expected extensions realloc tail not found in {vkr_pd_c}")
+            pdc = pd_hdr + pdc.replace(old_pd_tail, new_pd_tail, 1)
+            vkr_pd_c.write_text(pdc, encoding="utf-8")
+            print(f"[gpu-patch] {vkr_pd_c}: enabled Mesa 25.2 VK_KHR_external_memory_fd guest shim")
+
 
 def main() -> int:
     if len(sys.argv) < 3:

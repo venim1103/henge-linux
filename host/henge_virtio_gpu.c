@@ -1126,6 +1126,12 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
                 resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT;
                 break;
             }
+            if ((dev->cfg.capset_mask &
+                 ((1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL) |
+                  (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL2))) == 0U) {
+                resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+                break;
+            }
             if (find_context_locked(dev, ctx_id, NULL) != NULL) {
                 resp = HENGE_VIRTIO_GPU_RESP_ERR_INVALID_CONTEXT;
                 break;
@@ -1143,9 +1149,7 @@ HengeVirtioGpuRespType henge_virtio_gpu_process_ctrl(HengeVirtioGpuDevice *dev,
             }
             free_slot->active = true;
             free_slot->ctx_id = ctx_id;
-            free_slot->capset_id = (dev->cfg.mode == HENGE_GPU_BACKEND_VENUS_VK)
-                ? HENGE_VIRTIO_GPU_CAPSET_VENUS
-                : HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
+            free_slot->capset_id = HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
             free_slot->attached_resources = 0U;
             break;
         }
@@ -1604,9 +1608,13 @@ HengeVirtioGpuRespType henge_virtio_gpu_ctx_create(HengeVirtioGpuDevice *dev,
             return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
         }
     } else {
-        capset_id = (dev->cfg.mode == HENGE_GPU_BACKEND_VENUS_VK)
-            ? HENGE_VIRTIO_GPU_CAPSET_VENUS
-            : HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
+        if ((dev->cfg.capset_mask &
+             ((1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL) |
+              (1U << HENGE_VIRTIO_GPU_CAPSET_VIRGL2))) == 0U) {
+            pthread_mutex_unlock(&dev->lock);
+            return HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM;
+        }
+        capset_id = HENGE_VIRTIO_GPU_CAPSET_VIRGL2;
     }
     if (find_context_locked(dev, ctx_id, NULL) != NULL) {
         pthread_mutex_unlock(&dev->lock);

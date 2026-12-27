@@ -971,14 +971,14 @@ printf '[henge-desktop] Desktop installed (%s)! Reboot now with: %s reboot\n' "$
 EOF
 chmod 0755 "$BIN_DIR/henge-install-desktop"
 
-# 10. Install boot-time 3-state GPU auto-detector (VirGL 3D renderD128 vs 2D KMS card0 vs 2D GOP fb0)
+# 10. Install boot-time 3-state GPU auto-detector (VirGL/Hybrid 3D vs Venus-only/2D KMS vs 2D GOP fb0)
 cat <<'EOF' > "$SBIN_DIR/henge-xorg-autodetect"
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Synchronize Xorg and wlroots (labwc/sway) renderer config with live VirtIO-GPU state:
-#   1. /dev/dri/renderD128 present -> VirGL 3D (modesetting Glamor + WLR_RENDERER=gles2)
-#   2. /dev/dri/card0 only         -> Enhanced 2D KMS (modesetting AccelMethod=none + WLR_RENDERER=pixman)
-#   3. /dev/fb0 only               -> 2D UEFI GOP (10-fbdev.conf + CanGraphical=yes udev rule)
+#   1. /dev/dri/renderD128 with VirGL capsets -> VirGL/Hybrid 3D (modesetting Glamor + WLR_RENDERER=gles2)
+#   2. /dev/dri/card0 (2D KMS or Venus-only)  -> Software 2D KMS (modesetting AccelMethod=none + WLR_RENDERER=pixman)
+#   3. /dev/fb0 only                          -> 2D UEFI GOP (10-fbdev.conf + CanGraphical=yes udev rule)
 set -eu
 
 mkdir -p /etc/profile.d
@@ -1034,7 +1034,22 @@ EEOF
     fi
 }
 
+HAS_VIRGL=0
 if [ -e /dev/dri/renderD128 ]; then
+    if [ -x /usr/local/bin/henge-guest-agent ]; then
+        if /usr/local/bin/henge-guest-agent has-virgl /dev/dri/renderD128 >/dev/null 2>&1; then
+            HAS_VIRGL=1
+        fi
+    elif command -v henge-guest-agent >/dev/null 2>&1; then
+        if henge-guest-agent has-virgl /dev/dri/renderD128 >/dev/null 2>&1; then
+            HAS_VIRGL=1
+        fi
+    else
+        HAS_VIRGL=1
+    fi
+fi
+
+if [ "$HAS_VIRGL" -eq 1 ]; then
     write_wlr_env "gles2" "$VIRTIO_CARD"
     if [ -d /etc/X11 ]; then
         mkdir -p /etc/X11/xorg.conf.d

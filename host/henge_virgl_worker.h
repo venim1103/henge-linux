@@ -236,6 +236,13 @@ const char *henge_venus_active_icd_name(void);
 bool henge_venus_has_moltenvk_runtime(void);
 bool henge_venus_has_kosmickrisp_runtime(void);
 bool henge_venus_has_vulkan_runtime(void);
+void henge_venus_set_synthetic_ext_mem_fd(bool enabled);
+bool henge_venus_is_synthetic_ext_mem_fd(void);
+uint32_t henge_venus_filter_device_extensions(const char *const *in_exts,
+                                              uint32_t in_count,
+                                              bool strip_ext_mem_fd,
+                                              const char **out_exts,
+                                              uint32_t out_cap);
 void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(void);
 
 #ifdef __cplusplus

@@ -1316,18 +1316,24 @@ static void execute_work_cmd(HengeVirglWorker *w, HengeWorkNode *node) {
                 if (context_init != 0U) {
                     ctx_rc = virgl_renderer_context_create_with_flags(
                         node->ctx_id, context_init, nlen, debug_name);
-                } else {
+                } else if (w->enable_virgl) {
                     ctx_rc = virgl_renderer_context_create(node->ctx_id, nlen, debug_name);
+                } else {
+                    ctx_rc = EINVAL;
                 }
 #else
-                ctx_rc = virgl_renderer_context_create(node->ctx_id, nlen, debug_name);
+                ctx_rc = w->enable_virgl
+                    ? virgl_renderer_context_create(node->ctx_id, nlen, debug_name)
+                    : EINVAL;
 #endif
                 if (ctx_rc != 0) {
                     fprintf(stderr, "virgl-worker: CTX_CREATE failed (ctx=%u init=0x%x name=%s rc=%d)\n",
                             node->ctx_id, context_init, debug_name, ctx_rc);
                     (void)henge_virtio_gpu_process_ctrl(
                         w->gpu, HENGE_VIRTIO_GPU_CMD_CTX_DESTROY, node->ctx_id, 0U, 0U, 0U, 0U, 0U, NULL, 0U);
-                    resp_type = HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
+                    resp_type = (ctx_rc == EINVAL || ctx_rc == -EINVAL)
+                        ? HENGE_VIRTIO_GPU_RESP_ERR_INVALID_PARAM
+                        : HENGE_VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY;
                 }
             }
 #endif
@@ -3157,6 +3163,39 @@ const char *henge_venus_active_icd_name(void) {
     }
 }
 
+static atomic_bool g_venus_synth_ext_mem_fd = false;
+
+__attribute__((visibility("default")))
+void henge_venus_set_synthetic_ext_mem_fd(bool enabled) {
+    atomic_store_explicit(&g_venus_synth_ext_mem_fd, enabled, memory_order_release);
+}
+
+bool henge_venus_is_synthetic_ext_mem_fd(void) {
+    return atomic_load_explicit(&g_venus_synth_ext_mem_fd, memory_order_acquire);
+}
+
+uint32_t henge_venus_filter_device_extensions(const char *const *in_exts,
+                                              uint32_t in_count,
+                                              bool strip_ext_mem_fd,
+                                              const char **out_exts,
+                                              uint32_t out_cap) {
+    if (in_exts == NULL || out_exts == NULL || in_count == 0U || out_cap == 0U) {
+        return 0U;
+    }
+    uint32_t out_count = 0U;
+    for (uint32_t i = 0U; i < in_count && out_count < out_cap; i++) {
+        const char *name = in_exts[i];
+        if (name == NULL) {
+            continue;
+        }
+        if (strip_ext_mem_fd && strcmp(name, "VK_KHR_external_memory_fd") == 0) {
+            continue;
+        }
+        out_exts[out_count++] = name;
+    }
+    return out_count;
+}
+
 #if defined(__APPLE__) && TARGET_OS_IPHONE
 /* Match VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkFence): pointer on 64-bit, uint64_t on 32-bit. */
 #if defined(__LP64__) || defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
@@ -3172,6 +3211,10 @@ typedef int32_t (*HengeVkQueueSubmit2Fn)(void *queue, uint32_t submitCount, cons
 typedef int32_t (*HengeVkQueuePresentKhrFn)(void *queue, const void *pPresentInfo);
 typedef int32_t (*HengeVkCreateDeviceFn)(void *physDev, const void *pCreateInfo, const void *pAlloc, void **pDevice);
 typedef void (*HengeVkGetPhysDevMemProps2Fn)(void *physDev, void *pMemoryProperties);
+typedef void (*HengeVkGetPhysDevExtBufPropsFn)(void *physDev, const void *pExternalBufferInfo, void *pExternalBufferProperties);
+typedef int32_t (*HengeVkAllocateMemoryFn)(void *device, const void *pAllocateInfo, const void *pAlloc, void **pMemory);
+typedef int32_t (*HengeVkCreateBufferFn)(void *device, const void *pCreateInfo, const void *pAlloc, void **pBuffer);
+typedef int32_t (*HengeVkCreateImageFn)(void *device, const void *pCreateInfo, const void *pAlloc, void **pImage);
 
 typedef struct HengeVkBaseOutStruct {
     uint32_t                     sType;
@@ -3188,26 +3231,118 @@ typedef struct {
     uint64_t heapUsage[HENGE_VK_MAX_MEMORY_HEAPS];
 } HengeVkMemoryBudgetPropsExt;
 
-static pthread_mutex_t                       g_vk_loader_mu = PTHREAD_MUTEX_INITIALIZER;
-static bool                                  g_vk_mvk_probed = false;
-static void                                 *g_vk_mvk_handle = NULL;
-static HengeVkGetInstanceProcAddrFn          g_vk_mvk_gipa = NULL;
-static bool                                  g_vk_kk_probed = false;
-static void                                 *g_vk_kk_handle = NULL;
-static HengeVkGetInstanceProcAddrFn          g_vk_kk_gipa = NULL;
-static HengeVulkanActiveIcd                  g_vk_bound_icd = HENGE_VK_ICD_ACTIVE_NONE;
+/* Vulkan external memory constants for Mesa 25.2 VK_KHR_external_memory_fd host shim. */
+#define HENGE_VK_STYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO 1000072000U
+#define HENGE_VK_STYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO  1000072001U
+#define HENGE_VK_STYPE_EXPORT_MEMORY_ALLOCATE_INFO        1000072002U
+#define HENGE_VK_EXT_MEM_HANDLE_OPAQUE_FD_BIT             0x00000001U
+#define HENGE_VK_EXT_MEM_HANDLE_DMA_BUF_BIT               0x00000200U
+#define HENGE_VK_EXT_MEM_LINUX_FD_BITS                    (HENGE_VK_EXT_MEM_HANDLE_OPAQUE_FD_BIT | HENGE_VK_EXT_MEM_HANDLE_DMA_BUF_BIT)
+#define HENGE_VK_EXT_MEM_FEATURE_EXPORTABLE_BIT           0x00000002U
+#define HENGE_VK_EXT_MEM_FEATURE_IMPORTABLE_BIT           0x00000004U
 
-static _Atomic(HengeVkGetInstanceProcAddrFn) g_mvk_gipa = NULL;
-static _Atomic(HengeVkGetDeviceProcAddrFn)   g_mvk_gdpa = NULL;
-static _Atomic(HengeVkCreateDeviceFn)        g_mvk_create_dev = NULL;
-static _Atomic(HengeVkDestroyDeviceFn)       g_mvk_destroy_dev = NULL;
-static _Atomic(HengeVkDeviceWaitIdleFn)      g_mvk_dev_wait_idle = NULL;
-static _Atomic(HengeVkQueueSubmitFn)         g_mvk_queue_submit = NULL;
-static _Atomic(HengeVkQueueSubmit2Fn)        g_mvk_queue_submit2 = NULL;
-static _Atomic(HengeVkQueueSubmit2Fn)        g_mvk_queue_submit2_khr = NULL;
-static _Atomic(HengeVkQueuePresentKhrFn)     g_mvk_queue_present = NULL;
-static _Atomic(HengeVkGetPhysDevMemProps2Fn) g_mvk_get_mem_props2 = NULL;
-static _Atomic(HengeVkGetPhysDevMemProps2Fn) g_mvk_get_mem_props2_khr = NULL;
+typedef struct {
+    uint32_t           sType;
+    const void        *pNext;
+    uint32_t           flags;
+    uint32_t           queueCreateInfoCount;
+    const void        *pQueueCreateInfos;
+    uint32_t           enabledLayerCount;
+    const char *const *ppEnabledLayerNames;
+    uint32_t           enabledExtensionCount;
+    const char *const *ppEnabledExtensionNames;
+    const void        *pEnabledFeatures;
+} HengeVkDeviceCreateInfo;
+
+typedef struct {
+    uint32_t    sType;
+    const void *pNext;
+    uint32_t    handleTypes;
+} HengeVkExternalHandleInfo;
+
+typedef struct {
+    uint32_t    sType;
+    const void *pNext;
+    uint64_t    allocationSize;
+    uint32_t    memoryTypeIndex;
+} HengeVkMemoryAllocateInfo;
+
+typedef struct {
+    uint32_t        sType;
+    const void     *pNext;
+    uint32_t        flags;
+    uint64_t        size;
+    uint32_t        usage;
+    uint32_t        sharingMode;
+    uint32_t        queueFamilyIndexCount;
+    const uint32_t *pQueueFamilyIndices;
+} HengeVkBufferCreateInfo;
+
+typedef struct {
+    uint32_t        sType;
+    const void     *pNext;
+    uint32_t        flags;
+    uint32_t        imageType;
+    uint32_t        format;
+    uint32_t        extent_width;
+    uint32_t        extent_height;
+    uint32_t        extent_depth;
+    uint32_t        mipLevels;
+    uint32_t        arrayLayers;
+    uint32_t        samples;
+    uint32_t        tiling;
+    uint32_t        usage;
+    uint32_t        sharingMode;
+    uint32_t        queueFamilyIndexCount;
+    const uint32_t *pQueueFamilyIndices;
+    uint32_t        initialLayout;
+} HengeVkImageCreateInfo;
+
+typedef struct {
+    uint32_t    sType;
+    const void *pNext;
+    uint32_t    flags;
+    uint32_t    usage;
+    uint32_t    handleType;
+} HengeVkPhysDevExternalBufferInfo;
+
+typedef struct {
+    uint32_t externalMemoryFeatures;
+    uint32_t exportFromImportedHandleTypes;
+    uint32_t compatibleHandleTypes;
+} HengeVkExternalMemoryProperties;
+
+typedef struct {
+    uint32_t                        sType;
+    void                           *pNext;
+    HengeVkExternalMemoryProperties externalMemoryProperties;
+} HengeVkExternalBufferProperties;
+
+static pthread_mutex_t                         g_vk_loader_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool                                    g_vk_mvk_probed = false;
+static void                                   *g_vk_mvk_handle = NULL;
+static HengeVkGetInstanceProcAddrFn            g_vk_mvk_gipa = NULL;
+static bool                                    g_vk_kk_probed = false;
+static void                                   *g_vk_kk_handle = NULL;
+static HengeVkGetInstanceProcAddrFn            g_vk_kk_gipa = NULL;
+static HengeVulkanActiveIcd                    g_vk_bound_icd = HENGE_VK_ICD_ACTIVE_NONE;
+
+static _Atomic(HengeVkGetInstanceProcAddrFn)   g_mvk_gipa = NULL;
+static _Atomic(HengeVkGetDeviceProcAddrFn)     g_mvk_gdpa = NULL;
+static _Atomic(HengeVkCreateDeviceFn)          g_mvk_create_dev = NULL;
+static _Atomic(HengeVkDestroyDeviceFn)         g_mvk_destroy_dev = NULL;
+static _Atomic(HengeVkDeviceWaitIdleFn)        g_mvk_dev_wait_idle = NULL;
+static _Atomic(HengeVkQueueSubmitFn)           g_mvk_queue_submit = NULL;
+static _Atomic(HengeVkQueueSubmit2Fn)          g_mvk_queue_submit2 = NULL;
+static _Atomic(HengeVkQueueSubmit2Fn)          g_mvk_queue_submit2_khr = NULL;
+static _Atomic(HengeVkQueuePresentKhrFn)       g_mvk_queue_present = NULL;
+static _Atomic(HengeVkGetPhysDevMemProps2Fn)   g_mvk_get_mem_props2 = NULL;
+static _Atomic(HengeVkGetPhysDevMemProps2Fn)   g_mvk_get_mem_props2_khr = NULL;
+static _Atomic(HengeVkGetPhysDevExtBufPropsFn) g_mvk_get_ext_buf_props = NULL;
+static _Atomic(HengeVkGetPhysDevExtBufPropsFn) g_mvk_get_ext_buf_props_khr = NULL;
+static _Atomic(HengeVkAllocateMemoryFn)        g_mvk_alloc_mem = NULL;
+static _Atomic(HengeVkCreateBufferFn)          g_mvk_create_buf = NULL;
+static _Atomic(HengeVkCreateImageFn)           g_mvk_create_img = NULL;
 
 static void henge_vk_probe_moltenvk_locked(void) {
     if (g_vk_mvk_probed) {
@@ -3284,6 +3419,12 @@ static void henge_vk_bind_icd_locked(HengeVulkanActiveIcd chosen) {
     atomic_store_explicit(&g_mvk_queue_present, NULL, memory_order_release);
     atomic_store_explicit(&g_mvk_get_mem_props2, NULL, memory_order_release);
     atomic_store_explicit(&g_mvk_get_mem_props2_khr, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_get_ext_buf_props, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_get_ext_buf_props_khr, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_alloc_mem, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_create_buf, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_create_img, NULL, memory_order_release);
+    atomic_store_explicit(&g_venus_synth_ext_mem_fd, false, memory_order_release);
 
     if (chosen == HENGE_VK_ICD_ACTIVE_MOLTENVK && g_vk_mvk_handle != NULL && g_vk_mvk_gipa != NULL) {
         /* Resolve exported Vulkan entry points directly via dlsym so wrapped commands remain
@@ -3318,6 +3459,21 @@ static void henge_vk_bind_icd_locked(HengeVulkanActiveIcd chosen) {
                               memory_order_release);
         atomic_store_explicit(&g_mvk_get_mem_props2_khr,
                               (HengeVkGetPhysDevMemProps2Fn)dlsym(g_vk_mvk_handle, "vkGetPhysicalDeviceMemoryProperties2KHR"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_get_ext_buf_props,
+                              (HengeVkGetPhysDevExtBufPropsFn)dlsym(g_vk_mvk_handle, "vkGetPhysicalDeviceExternalBufferProperties"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_get_ext_buf_props_khr,
+                              (HengeVkGetPhysDevExtBufPropsFn)dlsym(g_vk_mvk_handle, "vkGetPhysicalDeviceExternalBufferPropertiesKHR"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_alloc_mem,
+                              (HengeVkAllocateMemoryFn)dlsym(g_vk_mvk_handle, "vkAllocateMemory"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_create_buf,
+                              (HengeVkCreateBufferFn)dlsym(g_vk_mvk_handle, "vkCreateBuffer"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_create_img,
+                              (HengeVkCreateImageFn)dlsym(g_vk_mvk_handle, "vkCreateImage"),
                               memory_order_release);
         g_vk_bound_icd = HENGE_VK_ICD_ACTIVE_MOLTENVK;
     } else if (chosen == HENGE_VK_ICD_ACTIVE_KOSMICKRISP && g_vk_kk_handle != NULL && g_vk_kk_gipa != NULL) {
@@ -3359,7 +3515,39 @@ static void henge_vk_ensure_bound(void) {
 static int32_t henge_wrap_vkCreateDevice(void *physDev, const void *pCreateInfo, const void *pAlloc, void **pDevice) {
     HengeVkCreateDeviceFn create_dev = atomic_load_explicit(&g_mvk_create_dev, memory_order_acquire);
     if (create_dev == NULL) return -13 /* VK_ERROR_UNKNOWN */;
-    int32_t res = create_dev(physDev, pCreateInfo, pAlloc, pDevice);
+    const void *effective_ci = pCreateInfo;
+    HengeVkDeviceCreateInfo filtered_ci;
+    const char **filtered_exts = NULL;
+    if (pCreateInfo != NULL && henge_venus_is_synthetic_ext_mem_fd()) {
+        const HengeVkDeviceCreateInfo *ci = (const HengeVkDeviceCreateInfo *)pCreateInfo;
+        bool has_synth = false;
+        if (ci->enabledExtensionCount > 0U && ci->ppEnabledExtensionNames != NULL) {
+            for (uint32_t i = 0U; i < ci->enabledExtensionCount; i++) {
+                if (ci->ppEnabledExtensionNames[i] != NULL &&
+                    strcmp(ci->ppEnabledExtensionNames[i], "VK_KHR_external_memory_fd") == 0) {
+                    has_synth = true;
+                    break;
+                }
+            }
+        }
+        if (has_synth) {
+            filtered_ci = *ci;
+            filtered_exts = (const char **)calloc(ci->enabledExtensionCount, sizeof(const char *));
+            if (filtered_exts != NULL) {
+                filtered_ci.enabledExtensionCount = henge_venus_filter_device_extensions(
+                    ci->ppEnabledExtensionNames,
+                    ci->enabledExtensionCount,
+                    true,
+                    filtered_exts,
+                    ci->enabledExtensionCount);
+                filtered_ci.ppEnabledExtensionNames =
+                    (filtered_ci.enabledExtensionCount > 0U) ? filtered_exts : NULL;
+                effective_ci = &filtered_ci;
+            }
+        }
+    }
+    int32_t res = create_dev(physDev, effective_ci, pAlloc, pDevice);
+    free(filtered_exts);
     if (res == 0 && pDevice != NULL && *pDevice != NULL) {
         HengeVkGetDeviceProcAddrFn gdpa = atomic_load_explicit(&g_mvk_gdpa, memory_order_acquire);
         if (gdpa != NULL) {
@@ -3528,6 +3716,168 @@ static void henge_wrap_vkGetPhysicalDeviceMemoryProperties2KHR(void *physDev, vo
     henge_wrap_vkGetPhysicalDeviceMemoryProperties2_impl(fn, physDev, pMemoryProperties);
 }
 
+static void henge_wrap_vkGetPhysicalDeviceExternalBufferProperties_impl(
+    HengeVkGetPhysDevExtBufPropsFn fn,
+    void *physDev,
+    const void *pExternalBufferInfo,
+    void *pExternalBufferProperties) {
+    if (fn != NULL) {
+        fn(physDev, pExternalBufferInfo, pExternalBufferProperties);
+    }
+    if (!henge_venus_is_synthetic_ext_mem_fd() ||
+        pExternalBufferInfo == NULL || pExternalBufferProperties == NULL) {
+        return;
+    }
+    const HengeVkPhysDevExternalBufferInfo *info =
+        (const HengeVkPhysDevExternalBufferInfo *)pExternalBufferInfo;
+    HengeVkExternalBufferProperties *props =
+        (HengeVkExternalBufferProperties *)pExternalBufferProperties;
+    if (info->handleType == HENGE_VK_EXT_MEM_HANDLE_OPAQUE_FD_BIT &&
+        props->externalMemoryProperties.externalMemoryFeatures == 0U) {
+        props->externalMemoryProperties.externalMemoryFeatures =
+            HENGE_VK_EXT_MEM_FEATURE_EXPORTABLE_BIT | HENGE_VK_EXT_MEM_FEATURE_IMPORTABLE_BIT;
+        props->externalMemoryProperties.exportFromImportedHandleTypes =
+            HENGE_VK_EXT_MEM_HANDLE_OPAQUE_FD_BIT;
+        props->externalMemoryProperties.compatibleHandleTypes =
+            HENGE_VK_EXT_MEM_HANDLE_OPAQUE_FD_BIT;
+    }
+}
+
+static void henge_wrap_vkGetPhysicalDeviceExternalBufferProperties(
+    void *physDev,
+    const void *pExternalBufferInfo,
+    void *pExternalBufferProperties) {
+    henge_wrap_vkGetPhysicalDeviceExternalBufferProperties_impl(
+        atomic_load_explicit(&g_mvk_get_ext_buf_props, memory_order_acquire),
+        physDev, pExternalBufferInfo, pExternalBufferProperties);
+}
+
+static void henge_wrap_vkGetPhysicalDeviceExternalBufferPropertiesKHR(
+    void *physDev,
+    const void *pExternalBufferInfo,
+    void *pExternalBufferProperties) {
+    HengeVkGetPhysDevExtBufPropsFn fn = atomic_load_explicit(&g_mvk_get_ext_buf_props_khr, memory_order_acquire);
+    if (fn == NULL) {
+        fn = atomic_load_explicit(&g_mvk_get_ext_buf_props, memory_order_acquire);
+    }
+    henge_wrap_vkGetPhysicalDeviceExternalBufferProperties_impl(
+        fn, physDev, pExternalBufferInfo, pExternalBufferProperties);
+}
+
+typedef struct {
+    HengeVkBaseOutStruct       *patched_prev;
+    HengeVkBaseOutStruct       *orig_prev_next;
+    HengeVkExternalHandleInfo  *patched_node;
+    uint32_t                    orig_handle_types;
+    HengeVkExternalHandleInfo   head_copy;
+} HengeVkPNextFdPatch;
+
+/* Strip Linux FD handle bits from a target external-memory pNext struct before calling
+ * MoltenVK/KosmicKrisp; avoids mutating caller memory when the target node is head->pNext
+ * and restores any deeper link mutation immediately after the host call returns. */
+static const void *henge_vk_pnext_strip_fd_begin(const void *head_pnext,
+                                                 uint32_t target_stype,
+                                                 HengeVkPNextFdPatch *patch) {
+    memset(patch, 0, sizeof(*patch));
+    if (!henge_venus_is_synthetic_ext_mem_fd() || head_pnext == NULL) {
+        return head_pnext;
+    }
+    HengeVkBaseOutStruct *prev = NULL;
+    HengeVkBaseOutStruct *cur = (HengeVkBaseOutStruct *)(uintptr_t)head_pnext;
+    while (cur != NULL) {
+        if (cur->sType == target_stype) {
+            HengeVkExternalHandleInfo *ext = (HengeVkExternalHandleInfo *)cur;
+            if ((ext->handleTypes & HENGE_VK_EXT_MEM_LINUX_FD_BITS) != 0U) {
+                uint32_t remaining = ext->handleTypes & ~HENGE_VK_EXT_MEM_LINUX_FD_BITS;
+                if (prev == NULL) {
+                    if (remaining == 0U) {
+                        return ext->pNext;
+                    }
+                    patch->head_copy = *ext;
+                    patch->head_copy.handleTypes = remaining;
+                    return &patch->head_copy;
+                }
+                if (remaining == 0U) {
+                    patch->patched_prev = prev;
+                    patch->orig_prev_next = prev->pNext;
+                    prev->pNext = (HengeVkBaseOutStruct *)(uintptr_t)ext->pNext;
+                } else {
+                    patch->patched_node = ext;
+                    patch->orig_handle_types = ext->handleTypes;
+                    ext->handleTypes = remaining;
+                }
+                break;
+            }
+        }
+        prev = cur;
+        cur = cur->pNext;
+    }
+    return head_pnext;
+}
+
+static void henge_vk_pnext_strip_fd_end(HengeVkPNextFdPatch *patch) {
+    if (patch->patched_prev != NULL) {
+        patch->patched_prev->pNext = patch->orig_prev_next;
+    }
+    if (patch->patched_node != NULL) {
+        patch->patched_node->handleTypes = patch->orig_handle_types;
+    }
+}
+
+static int32_t henge_wrap_vkAllocateMemory(void *device,
+                                           const void *pAllocateInfo,
+                                           const void *pAlloc,
+                                           void **pMemory) {
+    HengeVkAllocateMemoryFn fn = atomic_load_explicit(&g_mvk_alloc_mem, memory_order_acquire);
+    if (fn == NULL) return -13 /* VK_ERROR_UNKNOWN */;
+    if (pAllocateInfo == NULL || !henge_venus_is_synthetic_ext_mem_fd()) {
+        return fn(device, pAllocateInfo, pAlloc, pMemory);
+    }
+    HengeVkMemoryAllocateInfo local_ai = *(const HengeVkMemoryAllocateInfo *)pAllocateInfo;
+    HengeVkPNextFdPatch patch;
+    local_ai.pNext = henge_vk_pnext_strip_fd_begin(
+        local_ai.pNext, HENGE_VK_STYPE_EXPORT_MEMORY_ALLOCATE_INFO, &patch);
+    int32_t res = fn(device, &local_ai, pAlloc, pMemory);
+    henge_vk_pnext_strip_fd_end(&patch);
+    return res;
+}
+
+static int32_t henge_wrap_vkCreateBuffer(void *device,
+                                         const void *pCreateInfo,
+                                         const void *pAlloc,
+                                         void **pBuffer) {
+    HengeVkCreateBufferFn fn = atomic_load_explicit(&g_mvk_create_buf, memory_order_acquire);
+    if (fn == NULL) return -13 /* VK_ERROR_UNKNOWN */;
+    if (pCreateInfo == NULL || !henge_venus_is_synthetic_ext_mem_fd()) {
+        return fn(device, pCreateInfo, pAlloc, pBuffer);
+    }
+    HengeVkBufferCreateInfo local_ci = *(const HengeVkBufferCreateInfo *)pCreateInfo;
+    HengeVkPNextFdPatch patch;
+    local_ci.pNext = henge_vk_pnext_strip_fd_begin(
+        local_ci.pNext, HENGE_VK_STYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, &patch);
+    int32_t res = fn(device, &local_ci, pAlloc, pBuffer);
+    henge_vk_pnext_strip_fd_end(&patch);
+    return res;
+}
+
+static int32_t henge_wrap_vkCreateImage(void *device,
+                                        const void *pCreateInfo,
+                                        const void *pAlloc,
+                                        void **pImage) {
+    HengeVkCreateImageFn fn = atomic_load_explicit(&g_mvk_create_img, memory_order_acquire);
+    if (fn == NULL) return -13 /* VK_ERROR_UNKNOWN */;
+    if (pCreateInfo == NULL || !henge_venus_is_synthetic_ext_mem_fd()) {
+        return fn(device, pCreateInfo, pAlloc, pImage);
+    }
+    HengeVkImageCreateInfo local_ci = *(const HengeVkImageCreateInfo *)pCreateInfo;
+    HengeVkPNextFdPatch patch;
+    local_ci.pNext = henge_vk_pnext_strip_fd_begin(
+        local_ci.pNext, HENGE_VK_STYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, &patch);
+    int32_t res = fn(device, &local_ci, pAlloc, pImage);
+    henge_vk_pnext_strip_fd_end(&patch);
+    return res;
+}
+
 static HengeVkVoidFn henge_venus_get_device_proc_addr(void *device, const char *pName) {
     henge_vk_ensure_bound();
     if (pName == NULL) {
@@ -3588,6 +3938,36 @@ static HengeVkVoidFn henge_venus_get_device_proc_addr(void *device, const char *
         }
         if (device == NULL && atomic_load_explicit(&g_mvk_queue_present, memory_order_acquire) != NULL) {
             return (HengeVkVoidFn)henge_wrap_vkQueuePresentKHR;
+        }
+        return NULL;
+    }
+    if (strcmp(pName, "vkAllocateMemory") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_alloc_mem, (HengeVkAllocateMemoryFn)real_fn, memory_order_release);
+            return (HengeVkVoidFn)henge_wrap_vkAllocateMemory;
+        }
+        if (device == NULL && atomic_load_explicit(&g_mvk_alloc_mem, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkAllocateMemory;
+        }
+        return NULL;
+    }
+    if (strcmp(pName, "vkCreateBuffer") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_create_buf, (HengeVkCreateBufferFn)real_fn, memory_order_release);
+            return (HengeVkVoidFn)henge_wrap_vkCreateBuffer;
+        }
+        if (device == NULL && atomic_load_explicit(&g_mvk_create_buf, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkCreateBuffer;
+        }
+        return NULL;
+    }
+    if (strcmp(pName, "vkCreateImage") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_create_img, (HengeVkCreateImageFn)real_fn, memory_order_release);
+            return (HengeVkVoidFn)henge_wrap_vkCreateImage;
+        }
+        if (device == NULL && atomic_load_explicit(&g_mvk_create_img, memory_order_acquire) != NULL) {
+            return (HengeVkVoidFn)henge_wrap_vkCreateImage;
         }
         return NULL;
     }
@@ -3677,6 +4057,46 @@ void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(vo
         }
         return (real_fn != NULL || atomic_load_explicit(&g_mvk_get_mem_props2_khr, memory_order_acquire) != NULL)
             ? (HengeVkVoidFn)henge_wrap_vkGetPhysicalDeviceMemoryProperties2KHR
+            : NULL;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceExternalBufferProperties") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_get_ext_buf_props, (HengeVkGetPhysDevExtBufPropsFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_get_ext_buf_props, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkGetPhysicalDeviceExternalBufferProperties
+            : NULL;
+    }
+    if (strcmp(pName, "vkGetPhysicalDeviceExternalBufferPropertiesKHR") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_get_ext_buf_props_khr, (HengeVkGetPhysDevExtBufPropsFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_get_ext_buf_props_khr, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkGetPhysicalDeviceExternalBufferPropertiesKHR
+            : NULL;
+    }
+    if (strcmp(pName, "vkAllocateMemory") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_alloc_mem, (HengeVkAllocateMemoryFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_alloc_mem, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkAllocateMemory
+            : NULL;
+    }
+    if (strcmp(pName, "vkCreateBuffer") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_create_buf, (HengeVkCreateBufferFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_create_buf, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkCreateBuffer
+            : NULL;
+    }
+    if (strcmp(pName, "vkCreateImage") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_create_img, (HengeVkCreateImageFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_create_img, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkCreateImage
             : NULL;
     }
     return real_fn;
