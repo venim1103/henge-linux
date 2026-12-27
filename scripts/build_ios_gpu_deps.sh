@@ -534,6 +534,7 @@ fi
 SMOKE_C="$WORK_DIR/gpu_link_smoke.c"
 SMOKE_BIN="$WORK_DIR/gpu_link_smoke"
 cat <<'EOF' > "$SMOKE_C"
+#include <stdbool.h>
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #define VIRGL_RENDERER_UNSTABLE_APIS 1
@@ -543,6 +544,9 @@ void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(vo
     (void)instance;
     (void)pName;
     return (void (*)(void))0;
+}
+void henge_venus_set_synthetic_ext_mem_fd(bool enabled) {
+    (void)enabled;
 }
 int main(void) {
     EGLDisplay d = eglGetPlatformDisplay(0x3202, (void *)0, (const EGLAttrib *)0);
