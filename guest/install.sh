@@ -458,8 +458,10 @@ cat <<'EOF' > "$BIN_DIR/henge-install-desktop"
 set -eu
 
 DISTRO="unknown"
+VERSION_CODENAME=""
 if [ -r /etc/os-release ]; then
     DISTRO="$(awk -F= '/^ID=/{gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release 2>/dev/null || printf 'unknown')"
+    VERSION_CODENAME="$(awk -F= '/^VERSION_CODENAME=/{gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release 2>/dev/null || true)"
 fi
 
 ELEV_CMD="sudo"
@@ -548,10 +550,33 @@ if command -v apt-get >/dev/null 2>&1; then
             update-initramfs -u >/dev/null 2>&1 || true
         fi
     fi
-    if [ "$DISTRO" != "debian" ]; then
-        apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools 2>/dev/null || true
+    if [ "$DISTRO" = "debian" ] && [ "$VERSION_CODENAME" = "trixie" ]; then
+        ADDED_BPO_LIST=0
+        if ! apt-cache policy mesa-vulkan-drivers 2>/dev/null | grep -q 'trixie-backports'; then
+            if [ -r /usr/share/keyrings/debian-archive-keyring.gpg ]; then
+                printf 'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] http://deb.debian.org/debian trixie-backports main\n' > /etc/apt/sources.list.d/henge-trixie-backports.list
+            else
+                printf 'deb http://deb.debian.org/debian trixie-backports main\n' > /etc/apt/sources.list.d/henge-trixie-backports.list
+            fi
+            ADDED_BPO_LIST=1
+            apt-get update 2>/dev/null || true
+        fi
+        if apt-cache policy mesa-vulkan-drivers 2>/dev/null | grep -q 'trixie-backports'; then
+            printf '[henge-desktop] Installing Mesa & Venus Vulkan drivers from Debian trixie-backports...\n'
+            apt-get install -y --no-install-recommends -t trixie-backports \
+                mesa-vulkan-drivers libgl1-mesa-dri libegl-mesa0 libgles2 libglx-mesa0 libgbm1 2>/dev/null || \
+            apt-get install -y --no-install-recommends -t trixie-backports \
+                mesa-vulkan-drivers 2>/dev/null || \
+            apt-get install -y --no-install-recommends mesa-vulkan-drivers 2>/dev/null || true
+        else
+            if [ "$ADDED_BPO_LIST" -eq 1 ]; then
+                rm -f /etc/apt/sources.list.d/henge-trixie-backports.list
+            fi
+            apt-get install -y --no-install-recommends mesa-vulkan-drivers 2>/dev/null || true
+        fi
+        apt-get install -y --no-install-recommends vulkan-tools 2>/dev/null || true
     else
-        printf '[henge-desktop] Skipping default Vulkan WSI packages on Debian 13 (verify Mesa >= 26.2 before enabling Venus WSI).\n'
+        apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-tools 2>/dev/null || true
     fi
     systemctl set-default graphical.target >/dev/null 2>&1 || true
     systemctl enable --force sddm >/dev/null 2>&1 || true
