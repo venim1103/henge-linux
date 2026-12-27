@@ -1301,6 +1301,7 @@ def patch_virgl(virgl_root: Path) -> None:
                 "#if defined(__APPLE__)\n"
                 "#include <TargetConditionals.h>\n"
                 "#if TARGET_OS_IPHONE\n"
+                "#include <stdbool.h>\n"
                 "extern void henge_venus_set_synthetic_ext_mem_fd(bool enabled);\n"
                 "#endif\n"
                 "#endif\n"
