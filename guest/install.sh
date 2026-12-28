@@ -1012,7 +1012,7 @@ CONFIGURED_AGENT="${BIN_DIR}/henge-guest-agent"
 EOF
 cat <<'EOF' >> "$SBIN_DIR/henge-xorg-autodetect"
 # Synchronize Xorg and wlroots (labwc/sway) renderer config with live VirtIO-GPU state:
-#   1. VirtIO-GPU render node with VirGL capsets -> VirGL/Hybrid 3D (modesetting Glamor + WLR_RENDERER=gles2)
+#   1. VirtIO-GPU render node with VirGL capsets -> VirGL/Hybrid 3D (modesetting Glamor + WLR_RENDERER=gles2; pixman on Alpine)
 #   2. /dev/dri/card* (2D KMS or Venus-only)     -> Software 2D KMS (modesetting AccelMethod=none + WLR_RENDERER=pixman)
 #   3. /dev/fb0 only                             -> 2D UEFI GOP (10-fbdev.conf + CanGraphical=yes udev rule)
 set -eu
@@ -1110,8 +1110,18 @@ if [ -n "$VIRTIO_RENDER" ] && [ -e "$VIRTIO_RENDER" ]; then
     fi
 fi
 
+WLR_VIRGL_RENDERER="gles2"
+if [ -r /etc/os-release ]; then
+    AUTO_DISTRO="$(awk -F= '/^ID=/{gsub(/"/, "", $2); print tolower($2); exit}' /etc/os-release 2>/dev/null || true)"
+    if [ "$AUTO_DISTRO" = "alpine" ]; then
+        WLR_VIRGL_RENDERER="pixman"
+    fi
+elif [ -f /etc/alpine-release ]; then
+    WLR_VIRGL_RENDERER="pixman"
+fi
+
 if [ "$HAS_VIRGL" -eq 1 ]; then
-    write_wlr_env "gles2" "$VIRTIO_CARD"
+    write_wlr_env "$WLR_VIRGL_RENDERER" "$VIRTIO_CARD"
     if [ -d /etc/X11 ] || command -v Xorg >/dev/null 2>&1; then
         mkdir -p /etc/X11/xorg.conf.d
         rm -f /etc/X11/xorg.conf.d/10-fbdev.conf
