@@ -263,6 +263,8 @@ struct HengeVirglWorker {
 
 static pthread_mutex_t g_active_worker_mu = PTHREAD_MUTEX_INITIALIZER;
 static HengeVirglWorker *g_active_worker = NULL;
+static atomic_uint g_venus_dev_creates = 0U;
+static atomic_uint g_venus_dev_destroys = 0U;
 
 static void free_work_node(HengeWorkNode *node) {
     if (node == NULL) {
@@ -2964,8 +2966,6 @@ typedef struct {
 static HengeTrackedVkDevice g_venus_devices[HENGE_VENUS_MAX_VK_DEVICES];
 static uint32_t             g_venus_draining_devices = 0U;
 static bool                 g_venus_drain_pending = false;
-static atomic_uint          g_venus_dev_creates = 0U;
-static atomic_uint          g_venus_dev_destroys = 0U;
 
 static void venus_make_deadline(struct timespec *out_ts, uint32_t timeout_ms) {
     clock_gettime(CLOCK_REALTIME, out_ts);
@@ -3727,11 +3727,11 @@ static void henge_wrap_vkDestroyDevice(void *device, const void *pAlloc) {
             }
         }
         pthread_mutex_unlock(&g_venus_pause_mu);
+        uint32_t destroys = atomic_fetch_add_explicit(&g_venus_dev_destroys, 1U, memory_order_acq_rel) + 1U;
+        uint32_t creates = atomic_load_explicit(&g_venus_dev_creates, memory_order_acquire);
+        fprintf(stderr, "virgl-worker: vkDestroyDevice dev=%p (slot_found=%d dd=%d creates=%u destroys=%u)\n",
+                device, slot_found ? 1 : 0, destroy_dev != NULL ? 1 : 0, creates, destroys);
     }
-    uint32_t destroys = atomic_fetch_add_explicit(&g_venus_dev_destroys, 1U, memory_order_acq_rel) + 1U;
-    uint32_t creates = atomic_load_explicit(&g_venus_dev_creates, memory_order_acquire);
-    fprintf(stderr, "virgl-worker: vkDestroyDevice dev=%p (slot_found=%d dd=%d creates=%u destroys=%u)\n",
-            device, slot_found ? 1 : 0, destroy_dev != NULL ? 1 : 0, creates, destroys);
     if (destroy_dev != NULL) {
         destroy_dev(device, pAlloc);
     }

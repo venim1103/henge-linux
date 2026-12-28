@@ -2117,7 +2117,7 @@ struct MetalFramebufferRepresentable: UIViewRepresentable {
         view.suppressSoftwareKeyboard = suppressSoftwareKeyboard
         view.allowGuestResize = allowGuestResize
         view.onFocusChanged = { [weak view] isFocused in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak view] in
                 guard let view else { return }
                 if !isFocused && focusKeyboard {
                     focusKeyboard = false
@@ -2145,8 +2145,8 @@ struct MetalFramebufferRepresentable: UIViewRepresentable {
         uiView.suppressSoftwareKeyboard = suppressSoftwareKeyboard
         if context.coordinator.lastLayoutTrigger != layoutTrigger {
             context.coordinator.lastLayoutTrigger = layoutTrigger
-            DispatchQueue.main.async {
-                uiView.setNeedsLayout()
+            DispatchQueue.main.async { [weak uiView] in
+                uiView?.setNeedsLayout()
             }
         }
         if let pasteID = pendingPasteID,
@@ -2165,8 +2165,6 @@ struct MetalFramebufferRepresentable: UIViewRepresentable {
     static func dismantleUIView(_ uiView: MetalDisplaySurfaceView, coordinator: Coordinator) {
         uiView.prepareForTeardown()
         ExternalDisplayManager.shared.unregisterLocalDisplayLayer(uiView.metalLayer)
-        uiView.metalLayer?.contents = nil
-        uiView.metalLayer?.device = nil
     }
 }
 
