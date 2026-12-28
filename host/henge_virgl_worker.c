@@ -751,10 +751,14 @@ static void angle_teardown_metal_egl(HengeVirglWorker *w) {
         return;
     }
     angle_release_all_bindings(w);
+    if (w->egl_blit_ctx != EGL_NO_CONTEXT) {
+        eglMakeCurrent(w->egl_dpy, w->egl_dummy_surf, w->egl_dummy_surf, w->egl_blit_ctx);
+        glFinish();
+    } else if (w->egl_root_ctx != EGL_NO_CONTEXT) {
+        eglMakeCurrent(w->egl_dpy, w->egl_dummy_surf, w->egl_dummy_surf, w->egl_root_ctx);
+        glFinish();
+    }
     if (w->blit_src_fbo != 0U) {
-        if (w->egl_blit_ctx != EGL_NO_CONTEXT) {
-            eglMakeCurrent(w->egl_dpy, w->egl_dummy_surf, w->egl_dummy_surf, w->egl_blit_ctx);
-        }
         glDeleteFramebuffers(1, &w->blit_src_fbo);
         w->blit_src_fbo = 0U;
     }
@@ -772,6 +776,7 @@ static void angle_teardown_metal_egl(HengeVirglWorker *w) {
         w->egl_dummy_surf = EGL_NO_SURFACE;
     }
     eglTerminate(w->egl_dpy);
+    eglReleaseThread();
     w->egl_dpy = EGL_NO_DISPLAY;
 }
 
@@ -2342,9 +2347,19 @@ static void *virgl_worker_thread_main(void *arg) {
 
     flush_stale_fences(w, 0ULL, true);
 #if HENGE_WORKER_HAS_VIRGL
+#if HENGE_WORKER_HAS_ANGLE_EGL
+    angle_release_all_bindings(w);
+#endif
     if (w->virgl_initialized) {
+        /* Destroy all live VirGL & Venus contexts/resources before virgl_renderer_cleanup()
+         * so vkr_context/VkDevice/VkDeviceMemory blobs and GL textures are freed on VM stop. */
+        virgl_renderer_reset();
         virgl_renderer_cleanup(w);
         virgl_iov_clear_all(w);
+        pthread_mutex_lock(&w->mu);
+        w->virgl_initialized = false;
+        w->venus_initialized = false;
+        pthread_mutex_unlock(&w->mu);
     }
 #if HENGE_WORKER_HAS_ANGLE_EGL
     angle_teardown_metal_egl(w);
@@ -2427,6 +2442,13 @@ void henge_virgl_worker_destroy(HengeVirglWorker *worker) {
     if (worker->thread_started) {
         pthread_join(worker->thread, NULL);
         worker->thread_started = false;
+    }
+    if (worker->enable_venus) {
+        uint32_t orphaned = henge_venus_clear_orphaned_devices();
+        if (orphaned > 0U) {
+            fprintf(stderr, "virgl-worker: warning: cleared %u orphaned Venus VkDevice slot(s) after teardown\n",
+                    orphaned);
+        }
     }
 
     while (worker->q_head != NULL) {
@@ -3092,6 +3114,44 @@ void henge_venus_gate_end_submit(void) {
         }
     }
     pthread_mutex_unlock(&g_venus_pause_mu);
+}
+
+uint32_t henge_venus_tracked_device_count(void) {
+    uint32_t count = 0U;
+    pthread_mutex_lock(&g_venus_pause_mu);
+    for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+        if (g_venus_devices[i].device != NULL) {
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&g_venus_pause_mu);
+    return count;
+}
+
+uint32_t henge_venus_clear_orphaned_devices(void) {
+    uint32_t cleared = 0U;
+    pthread_mutex_lock(&g_venus_pause_mu);
+    if (g_venus_draining_devices > 0U) {
+        struct timespec deadline;
+        venus_make_deadline(&deadline, HENGE_VENUS_DESTROY_WAIT_MS);
+        while (g_venus_draining_devices > 0U) {
+            if (venus_deadline_expired(&deadline)) {
+                break;
+            }
+            int wrc = pthread_cond_timedwait(&g_venus_pause_cv, &g_venus_pause_mu, &deadline);
+            if (wrc != 0 && wrc != EINTR) {
+                break;
+            }
+        }
+    }
+    for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+        if (g_venus_devices[i].device != NULL && !g_venus_devices[i].draining) {
+            memset(&g_venus_devices[i], 0, sizeof(g_venus_devices[i]));
+            cleared++;
+        }
+    }
+    pthread_mutex_unlock(&g_venus_pause_mu);
+    return cleared;
 }
 
 void henge_venus_set_vram_cap_bytes(uint64_t vram_cap_bytes) {

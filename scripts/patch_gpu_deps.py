@@ -1200,8 +1200,10 @@ def patch_virgl(virgl_root: Path) -> None:
                 "   if (state.proxy_initialized)\n"
                 "      proxy_renderer_fini();\n"
                 "#ifdef ENABLE_VENUS\n"
-                "   if (state.vkr_initialized)\n"
+                "   if (state.vkr_initialized) {\n"
                 "      vkr_renderer_fini();\n"
+                "      state.vkr_initialized = false;\n"
+                "   }\n"
                 "#endif"
             )
             if old_cleanup not in vc:

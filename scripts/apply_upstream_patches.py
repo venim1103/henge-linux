@@ -1112,6 +1112,9 @@ void hv_fb_metal_destroy(HvFbDisplay *fb) {
         p->cursorTexWBack = 0;
         p->cursorTexHBack = 0;
         p->cursorPipeline = nil;
+        p->pipeline = nil;
+        p->queue = nil;
+        p->device = nil;
         p->lastCursorTexGen = 0;
         p->lastCursorTexGenBack = 0;
         p->activeCursorSlot = 0;

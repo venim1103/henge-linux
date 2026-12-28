@@ -28,6 +28,11 @@ extern "C" {
 
 static NSString *const HengeVMErrorDomain = @"io.hengelinux.vm";
 
+static uint64_t henge_current_metal_allocated_bytes(void) {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    return dev ? (uint64_t)[dev currentAllocatedSize] : 0ULL;
+}
+
 @interface HengeVMBridge () {
     BOOL _running;
     BOOL _stopping;
@@ -1135,12 +1140,16 @@ static void henge_on_vm_exit(int reason) {
     hengelinux_console_append_line("[bridge] stopGuest requested");
     _vmGen.fetch_add(1ULL, std::memory_order_acq_rel);
     hengelinux_set_display_presentation_paused(false);
+    uint64_t metalBeforeBytes = henge_current_metal_allocated_bytes();
 #if HENGE_HAS_UPSTREAM_ENGINE
     if (_vmCreated) {
         hv_winvm_set_display_layer(nullptr);
         hv_winvm_stop();
     }
 #endif
+    henge_gpu_telemetry_reset();
+    uint64_t metalAfterBytes = henge_current_metal_allocated_bytes();
+    uint32_t trackedVk = henge_venus_tracked_device_count();
     _running = NO;
     _vmCreated = NO;
     _activeRamMiB = 0;
@@ -1157,7 +1166,13 @@ static void henge_on_vm_exit(int reason) {
         _guestRamBytes = 0;
     }
     _statusText = @"Stopped";
-    hengelinux_console_append_line("[bridge] Guest stopped and RAM released");
+    char vramMsg[160];
+    std::snprintf(vramMsg, sizeof(vramMsg),
+                  "[bridge] Guest stopped and RAM released (Metal VRAM %llu MiB -> %llu MiB, vk_devs=%u)",
+                  (unsigned long long)(metalBeforeBytes >> 20),
+                  (unsigned long long)(metalAfterBytes >> 20),
+                  trackedVk);
+    hengelinux_console_append_line(vramMsg);
 }
 
 - (void)stopGuestWithCompletion:(nullable void (^)(void))completion {
@@ -1207,16 +1222,26 @@ static void henge_on_vm_exit(int reason) {
     hengelinux_reset_guest_hid_bridge_ready();
 
     dispatch_async(_stopQueue, ^{
+        uint64_t metalBeforeBytes = henge_current_metal_allocated_bytes();
 #if HENGE_HAS_UPSTREAM_ENGINE
         if (hadVM) {
             hv_winvm_stop();
         }
 #endif
+        henge_gpu_telemetry_reset();
         hengelinux_serial_clear();
         if (ramToFree != nullptr && ramBytesToFree > 0) {
             henge_free_ledger_exempt_ram(ramToFree, ramBytesToFree);
         }
-        hengelinux_console_append_line("[bridge] Guest stopped and RAM released");
+        uint64_t metalAfterBytes = henge_current_metal_allocated_bytes();
+        uint32_t trackedVk = henge_venus_tracked_device_count();
+        char vramMsg[160];
+        std::snprintf(vramMsg, sizeof(vramMsg),
+                      "[bridge] Guest stopped and RAM released (Metal VRAM %llu MiB -> %llu MiB, vk_devs=%u)",
+                      (unsigned long long)(metalBeforeBytes >> 20),
+                      (unsigned long long)(metalAfterBytes >> 20),
+                      trackedVk);
+        hengelinux_console_append_line(vramMsg);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_stopping = NO;
             self->_statusText = @"Stopped";

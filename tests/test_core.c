@@ -2139,6 +2139,36 @@ static void test_phase8_milestone83_dual_icd_selector(void) {
     HENGE_CHECK(all_kept == 3U && strcmp(out_exts[1], "VK_KHR_external_memory_fd") == 0);
     henge_venus_set_synthetic_ext_mem_fd(false);
     HENGE_CHECK(!henge_venus_is_synthetic_ext_mem_fd());
+
+    /* 7. Venus tracked-device audit/cleanup & post-stop GPU telemetry reset. */
+    HENGE_CHECK(henge_venus_tracked_device_count() == 0U);
+    HENGE_CHECK(henge_venus_clear_orphaned_devices() == 0U);
+    henge_gpu_telemetry_set_metal_allocated_bytes(210ULL << 20);
+    henge_gpu_telemetry_set_vram_tracked_bytes(64ULL << 20);
+    henge_gpu_telemetry_inc_3d_flushes();
+    henge_gpu_telemetry_reset();
+    HengeGpuTelemetrySnapshot tsnap;
+    memset(&tsnap, 0, sizeof(tsnap));
+    henge_gpu_telemetry_get_snapshot(&tsnap);
+    HENGE_CHECK(tsnap.metal_allocated_bytes == 0ULL &&
+                tsnap.vram_tracked_bytes == 0ULL &&
+                tsnap.virgl_3d_flushes == 0ULL);
+
+    HengeVirtioGpuConfig tcfg;
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_HYBRID_3D, 128U, &tcfg) == 0);
+    HengeVirtioGpuDevice *tgpu = henge_virtio_gpu_create(&tcfg);
+    HENGE_CHECK(tgpu != NULL);
+    HengeVirglWorkerConfig twcfg;
+    memset(&twcfg, 0, sizeof(twcfg));
+    twcfg.gpu = tgpu;
+    twcfg.enable_virgl = true;
+    twcfg.enable_venus = true;
+    twcfg.vram_mib = 128U;
+    HengeVirglWorker *tworker = henge_virgl_worker_create(&twcfg);
+    HENGE_CHECK(tworker != NULL);
+    henge_virgl_worker_destroy(tworker);
+    HENGE_CHECK(henge_venus_tracked_device_count() == 0U);
+    henge_virtio_gpu_destroy(tgpu);
 }
 
 int main(void) {
