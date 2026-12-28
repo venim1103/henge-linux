@@ -2140,9 +2140,13 @@ static void test_phase8_milestone83_dual_icd_selector(void) {
     henge_venus_set_synthetic_ext_mem_fd(false);
     HENGE_CHECK(!henge_venus_is_synthetic_ext_mem_fd());
 
-    /* 7. Venus tracked-device audit/cleanup & post-stop GPU telemetry reset. */
+    /* 7. Venus tracked-device/instance audit/reclamation & post-stop GPU telemetry reset. */
+    uint32_t reclaimed_devs = 99U, reclaimed_insts = 99U;
     HENGE_CHECK(henge_venus_tracked_device_count() == 0U);
+    HENGE_CHECK(henge_venus_tracked_instance_count() == 0U);
     HENGE_CHECK(henge_venus_clear_orphaned_devices() == 0U);
+    HENGE_CHECK(henge_venus_reclaim_orphaned_handles(&reclaimed_devs, &reclaimed_insts) == 0U);
+    HENGE_CHECK(reclaimed_devs == 0U && reclaimed_insts == 0U);
     henge_gpu_telemetry_set_metal_allocated_bytes(210ULL << 20);
     henge_gpu_telemetry_set_vram_tracked_bytes(64ULL << 20);
     henge_gpu_telemetry_inc_3d_flushes();
@@ -2168,6 +2172,7 @@ static void test_phase8_milestone83_dual_icd_selector(void) {
     HENGE_CHECK(tworker != NULL);
     henge_virgl_worker_destroy(tworker);
     HENGE_CHECK(henge_venus_tracked_device_count() == 0U);
+    HENGE_CHECK(henge_venus_tracked_instance_count() == 0U);
     henge_virtio_gpu_destroy(tgpu);
 }
 

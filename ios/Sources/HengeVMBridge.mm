@@ -29,8 +29,10 @@ extern "C" {
 static NSString *const HengeVMErrorDomain = @"io.hengelinux.vm";
 
 static uint64_t henge_current_metal_allocated_bytes(void) {
-    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    return dev ? (uint64_t)[dev currentAllocatedSize] : 0ULL;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        return dev ? (uint64_t)[dev currentAllocatedSize] : 0ULL;
+    }
 }
 
 @interface HengeVMBridge () {
@@ -1150,6 +1152,7 @@ static void henge_on_vm_exit(int reason) {
     henge_gpu_telemetry_reset();
     uint64_t metalAfterBytes = henge_current_metal_allocated_bytes();
     uint32_t trackedVk = henge_venus_tracked_device_count();
+    uint32_t trackedInst = henge_venus_tracked_instance_count();
     _running = NO;
     _vmCreated = NO;
     _activeRamMiB = 0;
@@ -1168,10 +1171,11 @@ static void henge_on_vm_exit(int reason) {
     _statusText = @"Stopped";
     char vramMsg[160];
     std::snprintf(vramMsg, sizeof(vramMsg),
-                  "[bridge] Guest stopped and RAM released (Metal VRAM %llu MiB -> %llu MiB, vk_devs=%u)",
+                  "[bridge] Guest stopped and RAM released (Metal VRAM %llu MiB -> %llu MiB, vk_devs=%u, vk_insts=%u)",
                   (unsigned long long)(metalBeforeBytes >> 20),
                   (unsigned long long)(metalAfterBytes >> 20),
-                  trackedVk);
+                  trackedVk,
+                  trackedInst);
     hengelinux_console_append_line(vramMsg);
 }
 
@@ -1235,12 +1239,14 @@ static void henge_on_vm_exit(int reason) {
         }
         uint64_t metalAfterBytes = henge_current_metal_allocated_bytes();
         uint32_t trackedVk = henge_venus_tracked_device_count();
+        uint32_t trackedInst = henge_venus_tracked_instance_count();
         char vramMsg[160];
         std::snprintf(vramMsg, sizeof(vramMsg),
-                      "[bridge] Guest stopped and RAM released (Metal VRAM %llu MiB -> %llu MiB, vk_devs=%u)",
+                      "[bridge] Guest stopped and RAM released (Metal VRAM %llu MiB -> %llu MiB, vk_devs=%u, vk_insts=%u)",
                       (unsigned long long)(metalBeforeBytes >> 20),
                       (unsigned long long)(metalAfterBytes >> 20),
-                      trackedVk);
+                      trackedVk,
+                      trackedInst);
         hengelinux_console_append_line(vramMsg);
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_stopping = NO;

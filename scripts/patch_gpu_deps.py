@@ -802,7 +802,11 @@ def patch_virgl(virgl_root: Path) -> None:
                 "void\n"
                 "vkr_device_memory_release(struct vkr_device_memory *mem)\n"
                 "{\n"
-                "   if (mem->gbm_bo)"
+                "   if (mem->gbm_bo)\n"
+                "      vkr_gbm_bo_destroy(mem->gbm_bo);\n"
+                "   if (mem->udmabuf_fd >= 0)\n"
+                "      close(mem->udmabuf_fd);\n"
+                "}"
             )
             new_rel = (
                 "void\n"
@@ -816,7 +820,15 @@ def patch_virgl(virgl_root: Path) -> None:
                 "         fn_unmap(mem->device->base.handle.device, mem->base.handle.device_memory);\n"
                 "      mem->mapped_ptr = NULL;\n"
                 "   }\n"
-                "   if (mem->gbm_bo)"
+                "   if (mem->gbm_bo) {\n"
+                "      vkr_gbm_bo_destroy(mem->gbm_bo);\n"
+                "      mem->gbm_bo = NULL;\n"
+                "   }\n"
+                "   if (mem->udmabuf_fd >= 0) {\n"
+                "      close(mem->udmabuf_fd);\n"
+                "      mem->udmabuf_fd = -1;\n"
+                "   }\n"
+                "}"
             )
             if old_rel not in dmc:
                 raise RuntimeError(f"Expected vkr_device_memory_release not found in {vkr_dm_c}")
@@ -907,8 +919,49 @@ def patch_virgl(virgl_root: Path) -> None:
             )
             if old_dm_exp not in vcc:
                 raise RuntimeError(f"Expected device_memory export block not found in {vkr_ctx_c}")
-            vkr_ctx_c.write_text(vcc.replace(old_dm_exp, new_dm_exp, 1), encoding="utf-8")
+            vcc = vcc.replace(old_dm_exp, new_dm_exp, 1)
             print(f"[gpu-patch] {vkr_ctx_c}: guarded fd dup/close for host_mem_ptr blobs")
+        if "HENGE_INPROC_VENUS_TEARDOWN" not in vcc:
+            old_worker_flag = (
+                "#ifdef ENABLE_RENDER_SERVER_WORKER_THREAD\n"
+                "   ctx->on_worker_thread = true;\n"
+                "#else\n"
+                "   ctx->on_worker_thread = false;\n"
+                "#endif"
+            )
+            new_worker_flag = (
+                "   /* HENGE_INPROC_VENUS_TEARDOWN: Venus runs in-process without a forked render\n"
+                "    * server, so vkr_context_destroy() must run vkDeviceWaitIdle, destroy child\n"
+                "    * Vulkan objects/memory, vkDestroyDevice, and vkDestroyInstance on abrupt\n"
+                "    * guest process exit (Ctrl+C -> CTX_DESTROY) and VM stop. */\n"
+                "   ctx->on_worker_thread = true;"
+            )
+            if old_worker_flag not in vcc:
+                raise RuntimeError(f"Expected on_worker_thread block not found in {vkr_ctx_c}")
+            vcc = vcc.replace(old_worker_flag, new_worker_flag, 1)
+            print(f"[gpu-patch] {vkr_ctx_c}: enabled in-process ctx->on_worker_thread Vulkan teardown")
+        vkr_ctx_c.write_text(vcc, encoding="utf-8")
+
+    vkr_dev_c = virgl_root / "src/venus/vkr_device.c"
+    if vkr_dev_c.is_file():
+        vdc = vkr_dev_c.read_text(encoding="utf-8")
+        if "HENGE_INPROC_VENUS_TEARDOWN" not in vdc:
+            old_free_mem = (
+                "      case VK_OBJECT_TYPE_DEVICE_MEMORY:\n"
+                "         vk->FreeMemory(device, obj->handle.device_memory, NULL);\n"
+                "         break;"
+            )
+            new_free_mem = (
+                "      case VK_OBJECT_TYPE_DEVICE_MEMORY:\n"
+                "         /* HENGE_INPROC_VENUS_TEARDOWN: unmap host blob before vkFreeMemory */\n"
+                "         vkr_device_memory_release((struct vkr_device_memory *)obj);\n"
+                "         vk->FreeMemory(device, obj->handle.device_memory, NULL);\n"
+                "         break;"
+            )
+            if old_free_mem not in vdc:
+                raise RuntimeError(f"Expected VK_OBJECT_TYPE_DEVICE_MEMORY FreeMemory case not found in {vkr_dev_c}")
+            vkr_dev_c.write_text(vdc.replace(old_free_mem, new_free_mem, 1), encoding="utf-8")
+            print(f"[gpu-patch] {vkr_dev_c}: unmap host memory blob before vkFreeMemory during context teardown")
 
     # 12. Direct in-process Venus dispatch in virglrenderer 1.2.0 (vkr_renderer.{h,c} + virglrenderer.c):
     #     Upstream 1.2.0 only initializes Venus via proxy_renderer_init() when VIRGL_RENDERER_RENDER_SERVER

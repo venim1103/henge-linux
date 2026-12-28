@@ -265,6 +265,8 @@ static pthread_mutex_t g_active_worker_mu = PTHREAD_MUTEX_INITIALIZER;
 static HengeVirglWorker *g_active_worker = NULL;
 static atomic_uint g_venus_dev_creates = 0U;
 static atomic_uint g_venus_dev_destroys = 0U;
+static atomic_uint g_venus_inst_creates = 0U;
+static atomic_uint g_venus_inst_destroys = 0U;
 
 static void free_work_node(HengeWorkNode *node) {
     if (node == NULL) {
@@ -2460,12 +2462,16 @@ void henge_virgl_worker_destroy(HengeVirglWorker *worker) {
         worker->thread_started = false;
     }
     if (worker->enable_venus) {
-        uint32_t orphaned = henge_venus_clear_orphaned_devices();
-        if (orphaned > 0U) {
-            fprintf(stderr, "virgl-worker: warning: cleared %u orphaned Venus VkDevice slot(s) after teardown (creates=%u destroys=%u)\n",
-                    orphaned,
+        uint32_t orphaned_devs = 0U;
+        uint32_t orphaned_insts = 0U;
+        (void)henge_venus_reclaim_orphaned_handles(&orphaned_devs, &orphaned_insts);
+        if (orphaned_devs > 0U || orphaned_insts > 0U) {
+            fprintf(stderr, "virgl-worker: warning: reclaimed orphaned Venus handles after teardown (devs=%u insts=%u, dev_c=%u dev_d=%u, inst_c=%u inst_d=%u)\n",
+                    orphaned_devs, orphaned_insts,
                     atomic_load_explicit(&g_venus_dev_creates, memory_order_acquire),
-                    atomic_load_explicit(&g_venus_dev_destroys, memory_order_acquire));
+                    atomic_load_explicit(&g_venus_dev_destroys, memory_order_acquire),
+                    atomic_load_explicit(&g_venus_inst_creates, memory_order_acquire),
+                    atomic_load_explicit(&g_venus_inst_destroys, memory_order_acquire));
         }
     }
 
@@ -2948,10 +2954,12 @@ static uint32_t             g_venus_active_submits = 0U;
 static atomic_uint_fast64_t g_venus_vram_cap_bytes = (512ULL * 1024ULL * 1024ULL);
 
 #define HENGE_VENUS_MAX_VK_DEVICES       16U
+#define HENGE_VENUS_MAX_VK_INSTANCES     16U
 #define HENGE_VENUS_DRAIN_STACK_SZ       (2U * 1024U * 1024U)
 #define HENGE_VENUS_DESTROY_WAIT_MS      250U
 typedef int32_t (*HengeVkDeviceWaitIdleFn)(void *device);
 typedef void (*HengeVkDestroyDeviceFn)(void *device, const void *pAlloc);
+typedef void (*HengeVkDestroyInstanceFn)(void *instance, const void *pAlloc);
 typedef struct {
     void                   *device;
     HengeVkDeviceWaitIdleFn wait_idle;
@@ -2962,10 +2970,16 @@ typedef struct {
     bool                    pending_destroy;
 } HengeTrackedVkDevice;
 
+typedef struct {
+    void                     *instance;
+    HengeVkDestroyInstanceFn  destroy_inst;
+} HengeTrackedVkInstance;
+
 /* Protected by g_venus_pause_mu (no Vulkan calls are ever executed while holding the lock). */
-static HengeTrackedVkDevice g_venus_devices[HENGE_VENUS_MAX_VK_DEVICES];
-static uint32_t             g_venus_draining_devices = 0U;
-static bool                 g_venus_drain_pending = false;
+static HengeTrackedVkDevice   g_venus_devices[HENGE_VENUS_MAX_VK_DEVICES];
+static HengeTrackedVkInstance g_venus_instances[HENGE_VENUS_MAX_VK_INSTANCES];
+static uint32_t               g_venus_draining_devices = 0U;
+static bool                   g_venus_drain_pending = false;
 
 static void venus_make_deadline(struct timespec *out_ts, uint32_t timeout_ms) {
     clock_gettime(CLOCK_REALTIME, out_ts);
@@ -3151,8 +3165,24 @@ uint32_t henge_venus_tracked_device_count(void) {
     return count;
 }
 
-uint32_t henge_venus_clear_orphaned_devices(void) {
-    uint32_t cleared = 0U;
+uint32_t henge_venus_tracked_instance_count(void) {
+    uint32_t count = 0U;
+    pthread_mutex_lock(&g_venus_pause_mu);
+    for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
+        if (g_venus_instances[i].instance != NULL) {
+            count++;
+        }
+    }
+    pthread_mutex_unlock(&g_venus_pause_mu);
+    return count;
+}
+
+uint32_t henge_venus_reclaim_orphaned_handles(uint32_t *out_devices, uint32_t *out_instances) {
+    HengeTrackedVkDevice   reclaim_devs[HENGE_VENUS_MAX_VK_DEVICES];
+    HengeTrackedVkInstance reclaim_insts[HENGE_VENUS_MAX_VK_INSTANCES];
+    uint32_t dev_count = 0U;
+    uint32_t inst_count = 0U;
+
     pthread_mutex_lock(&g_venus_pause_mu);
     if (g_venus_draining_devices > 0U) {
         struct timespec deadline;
@@ -3169,12 +3199,49 @@ uint32_t henge_venus_clear_orphaned_devices(void) {
     }
     for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
         if (g_venus_devices[i].device != NULL && !g_venus_devices[i].draining) {
+            reclaim_devs[dev_count++] = g_venus_devices[i];
             memset(&g_venus_devices[i], 0, sizeof(g_venus_devices[i]));
-            cleared++;
+        }
+    }
+    for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
+        if (g_venus_instances[i].instance != NULL) {
+            reclaim_insts[inst_count++] = g_venus_instances[i];
+            memset(&g_venus_instances[i], 0, sizeof(g_venus_instances[i]));
         }
     }
     pthread_mutex_unlock(&g_venus_pause_mu);
-    return cleared;
+
+    /* Host safety net: destroy any orphaned VkDevice before its parent VkInstance
+     * once virgl_thread and virgl_renderer_cleanup() have finished. */
+    for (uint32_t i = 0U; i < dev_count; i++) {
+        if (reclaim_devs[i].wait_idle != NULL) {
+            (void)reclaim_devs[i].wait_idle(reclaim_devs[i].device);
+        }
+        if (reclaim_devs[i].destroy_dev != NULL) {
+            reclaim_devs[i].destroy_dev(reclaim_devs[i].device, NULL);
+            atomic_fetch_add_explicit(&g_venus_dev_destroys, 1U, memory_order_acq_rel);
+        }
+    }
+    for (uint32_t i = 0U; i < inst_count; i++) {
+        if (reclaim_insts[i].destroy_inst != NULL) {
+            reclaim_insts[i].destroy_inst(reclaim_insts[i].instance, NULL);
+            atomic_fetch_add_explicit(&g_venus_inst_destroys, 1U, memory_order_acq_rel);
+        }
+    }
+
+    if (out_devices != NULL) {
+        *out_devices = dev_count;
+    }
+    if (out_instances != NULL) {
+        *out_instances = inst_count;
+    }
+    return dev_count + inst_count;
+}
+
+uint32_t henge_venus_clear_orphaned_devices(void) {
+    uint32_t devs = 0U;
+    (void)henge_venus_reclaim_orphaned_handles(&devs, NULL);
+    return devs;
 }
 
 void henge_venus_set_vram_cap_bytes(uint64_t vram_cap_bytes) {
@@ -3292,6 +3359,7 @@ typedef HengeVkVoidFn (*HengeVkGetDeviceProcAddrFn)(void *device, const char *pN
 typedef int32_t (*HengeVkQueueSubmitFn)(void *queue, uint32_t submitCount, const void *pSubmits, HengeVkFence fence);
 typedef int32_t (*HengeVkQueueSubmit2Fn)(void *queue, uint32_t submitCount, const void *pSubmits, HengeVkFence fence);
 typedef int32_t (*HengeVkQueuePresentKhrFn)(void *queue, const void *pPresentInfo);
+typedef int32_t (*HengeVkCreateInstanceFn)(const void *pCreateInfo, const void *pAlloc, void **pInstance);
 typedef int32_t (*HengeVkCreateDeviceFn)(void *physDev, const void *pCreateInfo, const void *pAlloc, void **pDevice);
 typedef void (*HengeVkGetPhysDevMemProps2Fn)(void *physDev, void *pMemoryProperties);
 typedef void (*HengeVkGetPhysDevExtBufPropsFn)(void *physDev, const void *pExternalBufferInfo, void *pExternalBufferProperties);
@@ -3412,6 +3480,8 @@ static HengeVulkanActiveIcd                    g_vk_bound_icd = HENGE_VK_ICD_ACT
 
 static _Atomic(HengeVkGetInstanceProcAddrFn)   g_mvk_gipa = NULL;
 static _Atomic(HengeVkGetDeviceProcAddrFn)     g_mvk_gdpa = NULL;
+static _Atomic(HengeVkCreateInstanceFn)        g_mvk_create_inst = NULL;
+static _Atomic(HengeVkDestroyInstanceFn)       g_mvk_destroy_inst = NULL;
 static _Atomic(HengeVkCreateDeviceFn)          g_mvk_create_dev = NULL;
 static _Atomic(HengeVkDestroyDeviceFn)         g_mvk_destroy_dev = NULL;
 static _Atomic(HengeVkDeviceWaitIdleFn)        g_mvk_dev_wait_idle = NULL;
@@ -3493,6 +3563,8 @@ static void henge_vk_bind_icd_locked(HengeVulkanActiveIcd chosen) {
     }
     atomic_store_explicit(&g_mvk_gipa, NULL, memory_order_release);
     atomic_store_explicit(&g_mvk_gdpa, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_create_inst, NULL, memory_order_release);
+    atomic_store_explicit(&g_mvk_destroy_inst, NULL, memory_order_release);
     atomic_store_explicit(&g_mvk_create_dev, NULL, memory_order_release);
     atomic_store_explicit(&g_mvk_destroy_dev, NULL, memory_order_release);
     atomic_store_explicit(&g_mvk_dev_wait_idle, NULL, memory_order_release);
@@ -3515,6 +3587,12 @@ static void henge_vk_bind_icd_locked(HengeVulkanActiveIcd chosen) {
         atomic_store_explicit(&g_mvk_gipa, g_vk_mvk_gipa, memory_order_release);
         atomic_store_explicit(&g_mvk_gdpa,
                               (HengeVkGetDeviceProcAddrFn)dlsym(g_vk_mvk_handle, "vkGetDeviceProcAddr"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_create_inst,
+                              (HengeVkCreateInstanceFn)dlsym(g_vk_mvk_handle, "vkCreateInstance"),
+                              memory_order_release);
+        atomic_store_explicit(&g_mvk_destroy_inst,
+                              (HengeVkDestroyInstanceFn)dlsym(g_vk_mvk_handle, "vkDestroyInstance"),
                               memory_order_release);
         atomic_store_explicit(&g_mvk_create_dev,
                               (HengeVkCreateDeviceFn)dlsym(g_vk_mvk_handle, "vkCreateDevice"),
@@ -3592,6 +3670,55 @@ HengeVulkanActiveIcd henge_venus_prepare_active_icd(void) {
 static void henge_vk_ensure_bound(void) {
     if (atomic_load_explicit(&g_mvk_gipa, memory_order_acquire) == NULL) {
         (void)henge_venus_prepare_active_icd();
+    }
+}
+
+static int32_t henge_wrap_vkCreateInstance(const void *pCreateInfo, const void *pAlloc, void **pInstance) {
+    HengeVkCreateInstanceFn create_inst = atomic_load_explicit(&g_mvk_create_inst, memory_order_acquire);
+    if (create_inst == NULL) return -13 /* VK_ERROR_UNKNOWN */;
+    int32_t res = create_inst(pCreateInfo, pAlloc, pInstance);
+    if (res == 0 && pInstance != NULL && *pInstance != NULL) {
+        HengeVkGetInstanceProcAddrFn gipa = atomic_load_explicit(&g_mvk_gipa, memory_order_acquire);
+        HengeVkDestroyInstanceFn di = (gipa != NULL)
+            ? (HengeVkDestroyInstanceFn)gipa(*pInstance, "vkDestroyInstance")
+            : NULL;
+        if (di != NULL) {
+            atomic_store_explicit(&g_mvk_destroy_inst, di, memory_order_release);
+        } else {
+            di = atomic_load_explicit(&g_mvk_destroy_inst, memory_order_acquire);
+        }
+        atomic_fetch_add_explicit(&g_venus_inst_creates, 1U, memory_order_acq_rel);
+        pthread_mutex_lock(&g_venus_pause_mu);
+        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
+            if (g_venus_instances[i].instance == NULL) {
+                g_venus_instances[i].instance = *pInstance;
+                g_venus_instances[i].destroy_inst = di;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_venus_pause_mu);
+    }
+    return res;
+}
+
+static void henge_wrap_vkDestroyInstance(void *instance, const void *pAlloc) {
+    HengeVkDestroyInstanceFn destroy_inst = atomic_load_explicit(&g_mvk_destroy_inst, memory_order_acquire);
+    if (instance != NULL) {
+        pthread_mutex_lock(&g_venus_pause_mu);
+        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
+            if (g_venus_instances[i].instance == instance) {
+                if (g_venus_instances[i].destroy_inst != NULL) {
+                    destroy_inst = g_venus_instances[i].destroy_inst;
+                }
+                memset(&g_venus_instances[i], 0, sizeof(g_venus_instances[i]));
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_venus_pause_mu);
+        atomic_fetch_add_explicit(&g_venus_inst_destroys, 1U, memory_order_acq_rel);
+    }
+    if (destroy_inst != NULL) {
+        destroy_inst(instance, pAlloc);
     }
 }
 
@@ -4086,6 +4213,22 @@ void (*henge_venus_get_instance_proc_addr(void *instance, const char *pName))(vo
     HengeVkVoidFn real_fn = (gipa != NULL) ? gipa(instance, pName) : NULL;
     if (strcmp(pName, "vkGetInstanceProcAddr") == 0) {
         return (real_fn != NULL || gipa != NULL) ? (HengeVkVoidFn)henge_venus_get_instance_proc_addr : NULL;
+    }
+    if (strcmp(pName, "vkCreateInstance") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_create_inst, (HengeVkCreateInstanceFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_create_inst, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkCreateInstance
+            : NULL;
+    }
+    if (strcmp(pName, "vkDestroyInstance") == 0) {
+        if (real_fn != NULL) {
+            atomic_store_explicit(&g_mvk_destroy_inst, (HengeVkDestroyInstanceFn)real_fn, memory_order_release);
+        }
+        return (real_fn != NULL || atomic_load_explicit(&g_mvk_destroy_inst, memory_order_acquire) != NULL)
+            ? (HengeVkVoidFn)henge_wrap_vkDestroyInstance
+            : NULL;
     }
     /* Return wrappers whenever MoltenVK exports the entry point (via GIPA or direct dlsym),
      * even if vkGetInstanceProcAddr(NULL, pName) returns NULL for non-global commands. */
