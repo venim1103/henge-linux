@@ -2968,11 +2968,15 @@ typedef struct {
     const void             *pending_destroy_alloc;
     bool                    draining;
     bool                    pending_destroy;
+    bool                    need_wait_idle;
 } HengeTrackedVkDevice;
 
 typedef struct {
     void                     *instance;
     HengeVkDestroyInstanceFn  destroy_inst;
+    HengeVkDestroyInstanceFn  pending_destroy_fn;
+    const void               *pending_destroy_alloc;
+    bool                      pending_destroy;
 } HengeTrackedVkInstance;
 
 /* Protected by g_venus_pause_mu (no Vulkan calls are ever executed while holding the lock). */
@@ -3009,16 +3013,49 @@ static void *venus_drain_thread_main(void *arg) {
         }
     }
 
-    HengeTrackedVkDevice deferred[HENGE_VENUS_MAX_VK_DEVICES];
-    uint32_t deferred_count = 0U;
+    HengeTrackedVkInstance deferred_insts[HENGE_VENUS_MAX_VK_INSTANCES];
+    uint32_t deferred_inst_count = 0U;
+
     pthread_mutex_lock(&g_venus_pause_mu);
     for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
         if (g_venus_devices[i].draining) {
             g_venus_devices[i].draining = false;
-            if (g_venus_devices[i].pending_destroy) {
-                deferred[deferred_count++] = g_venus_devices[i];
+        }
+    }
+    /* Keep g_venus_draining_devices > 0 while draining any deferred VkDevice destructions so
+     * parent VkInstances are guaranteed to outlive every child VkDevice drain and destroy. */
+    for (;;) {
+        HengeTrackedVkDevice deferred_devs[HENGE_VENUS_MAX_VK_DEVICES];
+        uint32_t deferred_dev_count = 0U;
+        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+            if (g_venus_devices[i].device != NULL && g_venus_devices[i].pending_destroy) {
+                deferred_devs[deferred_dev_count++] = g_venus_devices[i];
                 memset(&g_venus_devices[i], 0, sizeof(g_venus_devices[i]));
             }
+        }
+        if (deferred_dev_count == 0U) {
+            break;
+        }
+        pthread_mutex_unlock(&g_venus_pause_mu);
+        for (uint32_t i = 0U; i < deferred_dev_count; i++) {
+            if (deferred_devs[i].need_wait_idle && deferred_devs[i].wait_idle != NULL) {
+                (void)deferred_devs[i].wait_idle(deferred_devs[i].device);
+            }
+            if (deferred_devs[i].pending_destroy_fn != NULL) {
+                uint32_t destroys = atomic_fetch_add_explicit(&g_venus_dev_destroys, 1U, memory_order_acq_rel) + 1U;
+                uint32_t creates = atomic_load_explicit(&g_venus_dev_creates, memory_order_acquire);
+                fprintf(stderr, "virgl-worker: vkDestroyDevice deferred dev=%p (creates=%u destroys=%u)\n",
+                        deferred_devs[i].device, creates, destroys);
+                deferred_devs[i].pending_destroy_fn(deferred_devs[i].device, deferred_devs[i].pending_destroy_alloc);
+            }
+        }
+        pthread_mutex_lock(&g_venus_pause_mu);
+    }
+
+    for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
+        if (g_venus_instances[i].instance != NULL && g_venus_instances[i].pending_destroy) {
+            deferred_insts[deferred_inst_count++] = g_venus_instances[i];
+            memset(&g_venus_instances[i], 0, sizeof(g_venus_instances[i]));
         }
     }
     if (g_venus_draining_devices > 0U) {
@@ -3027,13 +3064,16 @@ static void *venus_drain_thread_main(void *arg) {
     pthread_cond_broadcast(&g_venus_pause_cv);
     pthread_mutex_unlock(&g_venus_pause_mu);
 
-    for (uint32_t i = 0U; i < deferred_count; i++) {
-        if (deferred[i].pending_destroy_fn != NULL) {
-            uint32_t destroys = atomic_fetch_add_explicit(&g_venus_dev_destroys, 1U, memory_order_acq_rel) + 1U;
-            uint32_t creates = atomic_load_explicit(&g_venus_dev_creates, memory_order_acquire);
-            fprintf(stderr, "virgl-worker: vkDestroyDevice deferred dev=%p (creates=%u destroys=%u)\n",
-                    deferred[i].device, creates, destroys);
-            deferred[i].pending_destroy_fn(deferred[i].device, deferred[i].pending_destroy_alloc);
+    for (uint32_t i = 0U; i < deferred_inst_count; i++) {
+        HengeVkDestroyInstanceFn fn = (deferred_insts[i].pending_destroy_fn != NULL)
+            ? deferred_insts[i].pending_destroy_fn
+            : deferred_insts[i].destroy_inst;
+        if (fn != NULL) {
+            uint32_t destroys = atomic_fetch_add_explicit(&g_venus_inst_destroys, 1U, memory_order_acq_rel) + 1U;
+            uint32_t creates = atomic_load_explicit(&g_venus_inst_creates, memory_order_acquire);
+            fprintf(stderr, "virgl-worker: vkDestroyInstance deferred inst=%p (creates=%u destroys=%u)\n",
+                    deferred_insts[i].instance, creates, destroys);
+            fn(deferred_insts[i].instance, deferred_insts[i].pending_destroy_alloc);
         }
     }
     return NULL;
@@ -3197,8 +3237,43 @@ uint32_t henge_venus_reclaim_orphaned_handles(uint32_t *out_devices, uint32_t *o
             }
         }
     }
+    if (g_venus_draining_devices > 0U) {
+        /* A detached drain/destroy thread is still active after the bounded wait. Defer all
+         * remaining orphaned devices and parent instances to that thread so vkDestroyInstance
+         * never executes while any child VkDevice is still draining or being destroyed. */
+        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
+            if (g_venus_devices[i].device != NULL) {
+                if (!g_venus_devices[i].pending_destroy) {
+                    g_venus_devices[i].pending_destroy = true;
+                    g_venus_devices[i].pending_destroy_fn = g_venus_devices[i].destroy_dev;
+                    g_venus_devices[i].pending_destroy_alloc = NULL;
+                    g_venus_devices[i].need_wait_idle = !g_venus_devices[i].draining;
+                }
+                dev_count++;
+            }
+        }
+        for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
+            if (g_venus_instances[i].instance != NULL) {
+                if (!g_venus_instances[i].pending_destroy) {
+                    g_venus_instances[i].pending_destroy = true;
+                    g_venus_instances[i].pending_destroy_fn = g_venus_instances[i].destroy_inst;
+                    g_venus_instances[i].pending_destroy_alloc = NULL;
+                }
+                inst_count++;
+            }
+        }
+        pthread_mutex_unlock(&g_venus_pause_mu);
+        if (out_devices != NULL) {
+            *out_devices = dev_count;
+        }
+        if (out_instances != NULL) {
+            *out_instances = inst_count;
+        }
+        return dev_count + inst_count;
+    }
+
     for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_DEVICES; i++) {
-        if (g_venus_devices[i].device != NULL && !g_venus_devices[i].draining) {
+        if (g_venus_devices[i].device != NULL) {
             reclaim_devs[dev_count++] = g_venus_devices[i];
             memset(&g_venus_devices[i], 0, sizeof(g_venus_devices[i]));
         }
@@ -3691,6 +3766,7 @@ static int32_t henge_wrap_vkCreateInstance(const void *pCreateInfo, const void *
         pthread_mutex_lock(&g_venus_pause_mu);
         for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
             if (g_venus_instances[i].instance == NULL) {
+                memset(&g_venus_instances[i], 0, sizeof(g_venus_instances[i]));
                 g_venus_instances[i].instance = *pInstance;
                 g_venus_instances[i].destroy_inst = di;
                 break;
@@ -3705,14 +3781,54 @@ static void henge_wrap_vkDestroyInstance(void *instance, const void *pAlloc) {
     HengeVkDestroyInstanceFn destroy_inst = atomic_load_explicit(&g_mvk_destroy_inst, memory_order_acquire);
     if (instance != NULL) {
         pthread_mutex_lock(&g_venus_pause_mu);
+        uint32_t slot_idx = HENGE_VENUS_MAX_VK_INSTANCES;
         for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
             if (g_venus_instances[i].instance == instance) {
-                if (g_venus_instances[i].destroy_inst != NULL) {
-                    destroy_inst = g_venus_instances[i].destroy_inst;
-                }
-                memset(&g_venus_instances[i], 0, sizeof(g_venus_instances[i]));
+                slot_idx = i;
                 break;
             }
+        }
+        bool had_slot = (slot_idx < HENGE_VENUS_MAX_VK_INSTANCES);
+        if (had_slot && g_venus_instances[slot_idx].destroy_inst != NULL) {
+            destroy_inst = g_venus_instances[slot_idx].destroy_inst;
+        }
+        if (g_venus_draining_devices > 0U) {
+            struct timespec deadline;
+            venus_make_deadline(&deadline, HENGE_VENUS_DESTROY_WAIT_MS);
+            while (g_venus_draining_devices > 0U) {
+                if (venus_deadline_expired(&deadline)) {
+                    break;
+                }
+                int wrc = pthread_cond_timedwait(&g_venus_pause_cv, &g_venus_pause_mu, &deadline);
+                if (wrc != 0 && wrc != EINTR) {
+                    break;
+                }
+            }
+            slot_idx = HENGE_VENUS_MAX_VK_INSTANCES;
+            for (uint32_t i = 0U; i < HENGE_VENUS_MAX_VK_INSTANCES; i++) {
+                if (g_venus_instances[i].instance == instance) {
+                    slot_idx = i;
+                    break;
+                }
+            }
+            if (had_slot && slot_idx == HENGE_VENUS_MAX_VK_INSTANCES) {
+                /* Drain thread already claimed and destroyed this instance. */
+                pthread_mutex_unlock(&g_venus_pause_mu);
+                return;
+            }
+            if (g_venus_draining_devices > 0U && slot_idx < HENGE_VENUS_MAX_VK_INSTANCES) {
+                g_venus_instances[slot_idx].pending_destroy = true;
+                g_venus_instances[slot_idx].pending_destroy_fn = destroy_inst;
+                g_venus_instances[slot_idx].pending_destroy_alloc = pAlloc;
+                pthread_mutex_unlock(&g_venus_pause_mu);
+                return;
+            }
+        }
+        if (slot_idx < HENGE_VENUS_MAX_VK_INSTANCES && g_venus_instances[slot_idx].instance == instance) {
+            if (g_venus_instances[slot_idx].destroy_inst != NULL) {
+                destroy_inst = g_venus_instances[slot_idx].destroy_inst;
+            }
+            memset(&g_venus_instances[slot_idx], 0, sizeof(g_venus_instances[slot_idx]));
         }
         pthread_mutex_unlock(&g_venus_pause_mu);
         atomic_fetch_add_explicit(&g_venus_inst_destroys, 1U, memory_order_acq_rel);
