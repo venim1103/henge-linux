@@ -8,6 +8,7 @@ on:
     branches: [main, 'mcp-ci-*']
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -17,6 +18,10 @@ concurrency:
 jobs:
   core-tests:
     name: Core & Platform Unit Tests (Linux)
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'build-ios'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -81,6 +86,10 @@ jobs:
 
   guest-agent-arm64:
     name: Build Static ARM64 musl Guest Agent
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.action != 'labeled' ||
+      github.event.label.name == 'build-ios'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 10
     steps:
@@ -107,6 +116,12 @@ jobs:
   ios-build:
     name: iOS Unsigned IPA Build (macOS)
     needs: [guest-agent-arm64]
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'build-ios') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'build-ios'))
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
