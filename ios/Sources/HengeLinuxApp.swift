@@ -1251,6 +1251,7 @@ struct HengeLinuxApp: App {
                             guestRamMiB: Int(effectiveRamMiB),
                             jitPoolMiB: SelfDebugJITClient.recommendedJitPoolMiB,
                             gpuBackendMode: Int(jitClient.gpuBackend.modeCode),
+                            vramCapMiB: vmStore.selectedMachine.vramCapMiB ?? 0,
                             refreshToken: memoryRefreshTick
                         )
                     }
@@ -1301,7 +1302,8 @@ struct HengeLinuxApp: App {
                         }
                     ),
                     externalDisplay: externalDisplay,
-                    oledAutoDimSeconds: $oledAutoDimSeconds
+                    oledAutoDimSeconds: $oledAutoDimSeconds,
+                    guestRamMiB: Int(effectiveRamMiB)
                 )
 
                 Section("Virtual Devices & Engine") {

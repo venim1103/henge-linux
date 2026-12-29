@@ -27,9 +27,44 @@ https://github.com/user-attachments/assets/f43fef95-46a3-4820-9e91-297a34cd32b6
 1. On your iPhone or iPad, download `HengeLinux-unsigned.ipa` from [Releases](https://github.com/venim1103/henge-linux/releases) (recommended) or the rolling [Nightly (`latest-ipa`)](https://github.com/venim1103/henge-linux/releases/tag/latest-ipa) build.
 2. Open **SideStore** (or **AltStore**), tap **`+`**, and select `HengeLinux-unsigned.ipa`.
 3. Sign and install the app with your Apple ID.
-   - *Free Apple ID note:* SideStore/AltStore strips `com.apple.developer.kernel.increased-memory-limit` and rewrites App Group prefixes on free Apple IDs. HengeLinux handles this automatically and displays live Jetsam headroom in the **Hardware** tab.
+   - *Free Apple ID note:* Stock SideStore/AltStore strips `com.apple.developer.kernel.increased-memory-limit` (~3.35 GiB Jetsam cap on 8 GB iPhones) and rewrites App Group prefixes on free Apple IDs. HengeLinux handles this automatically and displays live Jetsam headroom in the **Hardware** tab — see [Unlocking Extra RAM (`increased-memory-limit`)](#unlocking-extra-ram-increased-memory-limit--5-gib-on-8-gb-iphones) below to unlock **~5+ GiB** on a free Apple ID.
 4. Launch **HengeLinux** once so it initializes `Documents/Machines/`, `Documents/Firmware/`, and `Documents/Shared/`.
    - *Tip:* Open the **Information** tab anytime to verify your installed version, release/nightly channel, short Git commit hash, build date, linked engine status, and **Boot & Serial Logs**.
+
+---
+
+## Unlocking Extra RAM (`increased-memory-limit` — ~5+ GiB on 8 GB iPhones)
+
+Standard free Apple ID installs cap process memory at **~3.35 GiB**. Enabling the `com.apple.developer.kernel.increased-memory-limit` entitlement raises live Jetsam headroom to **~5.2+ GiB on 8 GB iPhones** (and **~7.5–12+ GiB** on 12–16 GB iPads/Pro models), letting you run larger Linux desktops or high-VRAM Vulkan compute / `llama.cpp` splits (for example, `1,024 MiB` Guest RAM + `3–4 GiB` custom VRAM ceiling).
+
+> **Important:** Back up your VM disks (`On My iPhone ▸ HengeLinux ▸ Machines` and `Firmware`) and your `.mobiledevicepairing` file in the iOS **Files** app before uninstalling any sideloaded app.
+
+### Option A: On-Device via SideInstaller + LiveContainer (No Computer Required)
+
+Using **LiveContainer + SideStore** alongside **[`FrizzleM/SideInstaller`](https://github.com/FrizzleM/SideInstaller/releases)** (v2.7.2+) bypasses both Apple's 3-active-app limit and free-account entitlement stripping completely on-device:
+
+1. **Install SideInstaller & LiveContainer:** Install the latest `SideInstaller.ipa` (from official GitHub Releases only) and `LiveContainer+SideStore.ipa` (Nightly recommended, choosing **Keep All Extensions — Use Main Profile**). Keep both apps signed with the **same signing certificate** (export your `.p12` from SideStore → Settings → **Export Signing Certificate...** and import it into both SideInstaller and **LiveContainer → Settings → Import Certificate** so refreshing one app never revokes the other).
+2. **Enable `Increased Memory Limit` on LiveContainer's App ID:** Connect **LocalDevVPN**, open **SideInstaller**, sign in with your Apple ID, open **Tools → Entitlements**, refresh your App IDs, select LiveContainer's main App ID (`com.kdt.livecontainer...`), and enable **Increased Memory Limit**.
+3. **Reinstall LiveContainer over itself (do not just Refresh):** In SideInstaller's **Install** tab, reinstall `LiveContainer+SideStore` directly over your existing copy (do not delete LiveContainer first) so SideInstaller fetches the updated provisioning profile and re-signs the binary.
+   - *If `increased-memory-limit` still does not appear in LiveContainer's Entitlement File:* Create a small `ram.entitlements` plist file in Files containing `<key>com.apple.developer.kernel.increased-memory-limit</key><true/>`, then in **SideInstaller → Install → Advanced → Customize → Modify → Entitlements**, attach `ram.entitlements` and reinstall LiveContainer over itself. SideInstaller remembers this override on future 7-day refreshes.
+4. **Verify LiveContainer's Entitlement File:** Open **LiveContainer → Settings → JIT-Less Mode Diagnose → Entitlement File** and confirm `com.apple.developer.kernel.increased-memory-limit` is `true`, and run **Test JIT-Less Mode**.
+5. **Import & Run HengeLinux inside LiveContainer:** Tap **`+`** in LiveContainer to import `HengeLinux-unsigned.ipa`. Long-press **HengeLinux → Settings** inside LiveContainer and enable **Use LiveContainer's Bundle ID** (for iOS 26+ JIT) and **Fix File Picker**. Enable JIT for LiveContainer via **SideInstaller → Tools → JIT** (or **StikDebug**).
+
+### Option B: One-Time USB Install via `iloader` v2.4.8+ (PC or Mac)
+
+1. Download **`nab138/iloader` v2.4.8+** from GitHub Releases on Windows, macOS, or Linux.
+2. Connect your iPhone/iPad over USB, sign in with the **exact same Apple ID** used in SideStore, and install `HengeLinux-unsigned.ipa` directly over your existing HengeLinux app (`iloader` automatically enables `increased-memory-limit` on the App ID while preserving your VM files).
+3. Subsequent 7-day refreshes in **SideStore** preserve the enabled entitlement.
+
+### Option C: Paid Apple Developer Account ($99/yr)
+
+Signing `HengeLinux-unsigned.ipa` with a paid Apple Developer certificate preserves `ios/HengeLinux.entitlements` (`increased-memory-limit` + `extended-virtual-addressing`) automatically without extra tools.
+
+### Verifying & Configuring Custom VRAM
+
+Open **HengeLinux → Hardware**:
+- The memory bar should switch from **Standard SideStore Ledger** to green **Entitled Jetsam Tier** (`Avail ~5,200+ MiB` on 8 GB iPhones).
+- Under **GPU Budget & Refresh Rate**, toggle off **Auto VRAM Ceiling** to set a custom VRAM ceiling up to **`8,192 MiB`** (slider, stepper, numeric MiB box, or `512M`–`4G` quick chips). GPU memory grows on demand, PCIe BAR 2/3 scales automatically (`2–16 GiB`, zero host VA cost), and live allocations auto-clamp at the `320 MiB` Jetsam floor to prevent OOM kills.
 
 ---
 

@@ -2402,7 +2402,7 @@ static HvVirtioGpuPci *henge_virtio_gpu_pci_create(HvMachine *m, HvPcie *bus, Hv
         mode = HENGE_GPU_BACKEND_HYBRID_3D;
     }
     uint32_t vram_mib = g_wv_gpu_vram_mib;
-    if (vram_mib < 64u || vram_mib > 2048u) {
+    if (vram_mib < HENGE_GPU_MIN_VRAM_CAP_MIB || vram_mib > HENGE_GPU_MAX_VRAM_CAP_MIB) {
         vram_mib = (mode != HENGE_GPU_BACKEND_GOP_2D) ? 512u : 128u;
     }
     HengeVirtioGpuConfig cfg;
@@ -2460,8 +2460,8 @@ static HvVirtioGpuPci *henge_virtio_gpu_pci_create(HvMachine *m, HvPcie *bus, Hv
     g->vio.on_reset = vgpu_reset;
     g->vio.config_len = 16;
     if (g->worker != NULL) {
-        /* 2 GiB 64-bit prefetchable HOST_VISIBLE SHM aperture on PCIe BAR 2/3 (zero host VA cost). */
-        g->shm_bar_size = 2ull << 30;
+        /* Dynamically sized power-of-two 64-bit prefetchable HOST_VISIBLE SHM aperture (2-16 GiB) on PCIe BAR 2/3 (zero host VA cost). */
+        g->shm_bar_size = henge_gpu_shm_bar_size_bytes(vram_mib);
         if (hv_virtio_add_shm_region(&g->vio, HENGE_VIRTIO_GPU_SHM_ID_HOST_VISIBLE, 2, g->shm_bar_size) == 0) {
             g->vio.pci.on_config_write = vgpu_pci_config_write;
         } else {
@@ -2583,7 +2583,7 @@ void hv_winvirt_set_virtio_gpu(int enable) {
 void hv_winvirt_set_virtio_gpu_config(int enable, int backend_mode, uint32_t vram_mib) {
     g_wv_enable_virtio_gpu = enable ? 1 : 0;
     g_wv_gpu_backend_mode = (backend_mode >= 0 && backend_mode <= 3) ? backend_mode : 0;
-    g_wv_gpu_vram_mib = (vram_mib >= 64u && vram_mib <= 2048u)
+    g_wv_gpu_vram_mib = (vram_mib >= HENGE_GPU_MIN_VRAM_CAP_MIB && vram_mib <= HENGE_GPU_MAX_VRAM_CAP_MIB)
         ? vram_mib
         : ((g_wv_gpu_backend_mode >= 1 && g_wv_gpu_backend_mode <= 3) ? 512u : 128u);
 }

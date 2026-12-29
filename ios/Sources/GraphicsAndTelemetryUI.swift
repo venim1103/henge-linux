@@ -91,6 +91,7 @@ struct JetsamMemoryBreakdownBar: View {
     let guestRamMiB: Int
     let jitPoolMiB: Int
     let gpuBackendMode: Int
+    var vramCapMiB: Int = 0
     let refreshToken: Int
 
     private var liveAvailMiB: Int {
@@ -116,8 +117,33 @@ struct JetsamMemoryBreakdownBar: View {
         isJitAlreadyAllocated ? 0 : jitPoolMiB
     }
 
-    private var gpuReserveMiB: Int {
+    private var is3DOrVulkanBackend: Bool {
+        gpuBackendMode == 1 || gpuBackendMode == 3 || gpuBackendMode == 4
+    }
+
+    private var baseGpuReserveMiB: Int {
         Int(henge_gpu_ram_reserve_mib(Int32(gpuBackendMode), henge_available_memory_bytes()))
+    }
+
+    private var maxSafeVramMiB: Int {
+        max(0, liveAvailMiB - guestRamMiB - pendingJitMiB - 320)
+    }
+
+    private var gpuReserveMiB: Int {
+        if is3DOrVulkanBackend && vramCapMiB > 0 {
+            return min(vramCapMiB, maxSafeVramMiB)
+        }
+        return baseGpuReserveMiB
+    }
+
+    private var gpuLegendText: String {
+        if is3DOrVulkanBackend && vramCapMiB > 0 {
+            if vramCapMiB > maxSafeVramMiB {
+                return "VRAM ≤\(gpuReserveMiB)M"
+            }
+            return "VRAM \(vramCapMiB)M"
+        }
+        return "GPU \(gpuReserveMiB)M"
     }
 
     private var ceilingMiB: Int {
@@ -129,7 +155,8 @@ struct JetsamMemoryBreakdownBar: View {
     }
 
     private var isOverBudget: Bool {
-        (guestRamMiB + pendingJitMiB + gpuReserveMiB + 256) > liveAvailMiB
+        let requiredReserve = (is3DOrVulkanBackend && vramCapMiB > 0) ? 128 : baseGpuReserveMiB
+        return (guestRamMiB + pendingJitMiB + requiredReserve + 256) > liveAvailMiB
     }
 
     var body: some View {
@@ -178,8 +205,8 @@ struct JetsamMemoryBreakdownBar: View {
             HStack(spacing: 10) {
                 legendDot(color: isOverBudget ? .orange : .blue, text: "Guest \(guestRamMiB)M")
                 legendDot(color: .purple, text: isJitAlreadyAllocated ? "JIT Live" : "JIT \(jitPoolMiB)M")
-                if gpuReserveMiB > 0 {
-                    legendDot(color: .teal, text: "GPU \(gpuReserveMiB)M")
+                if gpuReserveMiB > 0 || (is3DOrVulkanBackend && vramCapMiB > 0) {
+                    legendDot(color: .teal, text: gpuLegendText)
                 }
                 Spacer()
                 Text("Free \(freeMarginMiB)M")
@@ -188,7 +215,7 @@ struct JetsamMemoryBreakdownBar: View {
             }
 
             if !isEntitled {
-                Text("Tip: Free SideStore installs cap RAM at ~3.35 GiB. Enabling increased-memory-limit (GetMoreRam / paid Dev ID) unlocks ~5+ GiB for 3D VirGL desktops.")
+                Text("Tip: Free SideStore installs cap RAM at ~3.35 GiB. Enabling increased-memory-limit (SideInstaller + LiveContainer, iloader v2.4.8+, or paid Dev ID — see docs/SETUP.md) unlocks ~5+ GiB for 3D VirGL & Vulkan compute.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -218,15 +245,23 @@ struct GraphicsDisplayConfigSections: View {
     @Binding var dualScanoutEnabled: Bool
     @ObservedObject var externalDisplay: ExternalDisplayManager
     @Binding var oledAutoDimSeconds: Int
+    var guestRamMiB: Int = 0
 
     @State private var shaderCacheBytes: UInt64 = HengeVMBridge.shared.shaderCacheSizeBytes()
     @State private var cacheClearedNotice: Bool = false
+    @State private var vramInputText: String = ""
+    @State private var lastCustomVramMiB: Int = 1024
 
-    private let vramOptions: [(mib: Int, label: String)] = [
-        (0, "Auto (Jetsam-Aware)"),
-        (256, "256 MiB (Standard Ledger)"),
-        (512, "512 MiB (Entitled 8 GB)"),
-        (1024, "1,024 MiB (12–16 GB)")
+    private static let minCustomVramMiB: Int = 256
+    private static let maxCustomVramMiB: Int = Int(HENGE_GPU_MAX_VRAM_CAP_MIB)
+
+    private let vramPresets: [(mib: Int, label: String)] = [
+        (0, "Auto"),
+        (512, "512M"),
+        (1024, "1G"),
+        (2048, "2G"),
+        (3072, "3G"),
+        (4096, "4G")
     ]
 
     private let refreshOptions: [(hz: Int, label: String)] = [
@@ -234,6 +269,46 @@ struct GraphicsDisplayConfigSections: View {
         (60, "60 Hz (Recommended)"),
         (120, "120 Hz (ProMotion Opt-In)")
     ]
+
+    private var autoDefaultVramMiB: Int {
+        Int(henge_gpu_default_vram_cap_mib(ProcessInfo.processInfo.physicalMemory, henge_available_memory_bytes()))
+    }
+
+    private var effectiveConfiguredVramMiB: Int {
+        if vramCapMiB > 0 {
+            return min(max(vramCapMiB, Int(HENGE_GPU_MIN_VRAM_CAP_MIB)), Self.maxCustomVramMiB)
+        }
+        return autoDefaultVramMiB
+    }
+
+    private var sliderMaxVramMiB: Int {
+        let availMiB = Int(henge_available_memory_bytes() / (1024 * 1024))
+        let baseUpper = max(4096, availMiB > 0 ? ((availMiB / 128) * 128) : 4096)
+        let upper = max(baseUpper, effectiveConfiguredVramMiB)
+        return min(upper, Self.maxCustomVramMiB)
+    }
+
+    private var effectiveLiveVramHeadroomMiB: Int? {
+        let availBytes = henge_available_memory_bytes()
+        guard availBytes > 0 else { return nil }
+        let availMiB = Int(availBytes / (1024 * 1024))
+        let pendingJit = henge_jit_current_pool(nil) ? 0 : SelfDebugJITClient.recommendedJitPoolMiB
+        return max(0, availMiB - guestRamMiB - pendingJit - 320)
+    }
+
+    private var vramAdvisoryText: String {
+        let barGiB = henge_gpu_shm_bar_size_bytes(UInt32(effectiveConfiguredVramMiB)) >> 30
+        if vramCapMiB == 0 {
+            return "Auto selects \(autoDefaultVramMiB) MiB for this Jetsam tier · PCIe BAR 2/3 aperture: \(barGiB) GiB."
+        }
+        if let headroom = effectiveLiveVramHeadroomMiB {
+            if effectiveConfiguredVramMiB > headroom {
+                return "Allocations grow on demand up to \(effectiveConfiguredVramMiB) MiB and auto-clamp at ~\(headroom) MiB (320 MiB Jetsam floor) · BAR 2/3: \(barGiB) GiB."
+            }
+            return "Up to \(effectiveConfiguredVramMiB) MiB on demand (live headroom ~\(headroom) MiB after Guest RAM & 320 MiB floor) · BAR 2/3: \(barGiB) GiB."
+        }
+        return "Custom ceiling (256–8,192 MiB) allocated on demand · PCIe BAR 2/3 aperture: \(barGiB) GiB."
+    }
 
     var body: some View {
         Group {
@@ -291,11 +366,133 @@ struct GraphicsDisplayConfigSections: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
-                Picker("VRAM Ceiling", selection: $vramCapMiB) {
-                    ForEach(vramOptions, id: \.mib) { opt in
-                        Text(opt.label).tag(opt.mib)
+                VStack(alignment: .leading, spacing: 10) {
+                    Toggle(
+                        "Auto VRAM Ceiling (Jetsam-Aware)",
+                        isOn: Binding(
+                            get: { vramCapMiB == 0 },
+                            set: { useAuto in
+                                if useAuto {
+                                    if vramCapMiB > 0 {
+                                        lastCustomVramMiB = vramCapMiB
+                                    }
+                                    vramCapMiB = 0
+                                } else {
+                                    let restored = min(
+                                        max(lastCustomVramMiB, Self.minCustomVramMiB),
+                                        Self.maxCustomVramMiB
+                                    )
+                                    vramCapMiB = restored
+                                    vramInputText = "\(restored)"
+                                }
+                            }
+                        )
+                    )
+
+                    if vramCapMiB > 0 {
+                        HStack(spacing: 8) {
+                            Text("VRAM Ceiling (MiB)")
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            TextField("MiB", text: $vramInputText)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .monospacedDigit()
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 92)
+                                .onChange(of: vramInputText) { _, newValue in
+                                    let digits = newValue.filter(\.isNumber)
+                                    if let parsed = Int(digits), parsed > 0 {
+                                        let clamped = min(
+                                            max(parsed, Int(HENGE_GPU_MIN_VRAM_CAP_MIB)),
+                                            Self.maxCustomVramMiB
+                                        )
+                                        if vramCapMiB != clamped {
+                                            vramCapMiB = clamped
+                                            lastCustomVramMiB = clamped
+                                        }
+                                    }
+                                }
+                                .onSubmit {
+                                    vramInputText = "\(effectiveConfiguredVramMiB)"
+                                }
+                            Stepper(
+                                "",
+                                value: Binding(
+                                    get: { effectiveConfiguredVramMiB },
+                                    set: { newVal in
+                                        let clamped = min(
+                                            max(newVal, Self.minCustomVramMiB),
+                                            Self.maxCustomVramMiB
+                                        )
+                                        vramCapMiB = clamped
+                                        lastCustomVramMiB = clamped
+                                        vramInputText = "\(clamped)"
+                                    }
+                                ),
+                                in: Self.minCustomVramMiB...Self.maxCustomVramMiB,
+                                step: 128
+                            )
+                            .labelsHidden()
+                        }
+
+                        Slider(
+                            value: Binding(
+                                get: { Double(min(max(effectiveConfiguredVramMiB, Self.minCustomVramMiB), sliderMaxVramMiB)) },
+                                set: { newVal in
+                                    let stepped = Int((newVal / 128.0).rounded()) * 128
+                                    let clamped = min(
+                                        max(stepped, Self.minCustomVramMiB),
+                                        sliderMaxVramMiB
+                                    )
+                                    vramCapMiB = clamped
+                                    lastCustomVramMiB = clamped
+                                    vramInputText = "\(clamped)"
+                                }
+                            ),
+                            in: Double(Self.minCustomVramMiB)...Double(sliderMaxVramMiB),
+                            step: 128
+                        )
                     }
+
+                    HStack(spacing: 6) {
+                        ForEach(vramPresets, id: \.mib) { preset in
+                            Button {
+                                if preset.mib == 0 {
+                                    if vramCapMiB > 0 {
+                                        lastCustomVramMiB = vramCapMiB
+                                    }
+                                    vramCapMiB = 0
+                                } else {
+                                    vramCapMiB = preset.mib
+                                    lastCustomVramMiB = preset.mib
+                                    vramInputText = "\(preset.mib)"
+                                }
+                            } label: {
+                                Text(preset.label)
+                                    .font(.caption2.weight(.semibold).monospacedDigit())
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(vramCapMiB == preset.mib ? .blue : .secondary)
+                        }
+                        Spacer(minLength: 4)
+                        Text(vramCapMiB == 0
+                             ? "Auto"
+                             : "\(String(format: "%.2f", Double(effectiveConfiguredVramMiB) / 1024.0)) GiB")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .fixedSize()
+                    }
+
+                    Text(vramAdvisoryText)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 2)
                 Picker("Target Refresh Rate", selection: $refreshRateHz) {
                     ForEach(refreshOptions, id: \.hz) { opt in
                         Text(opt.label).tag(opt.hz)
@@ -354,6 +551,20 @@ struct GraphicsDisplayConfigSections: View {
         .onAppear {
             shaderCacheBytes = HengeVMBridge.shared.shaderCacheSizeBytes()
             cacheClearedNotice = false
+            if vramCapMiB > 0 {
+                lastCustomVramMiB = vramCapMiB
+                vramInputText = "\(vramCapMiB)"
+            } else if vramInputText.isEmpty {
+                vramInputText = "\(lastCustomVramMiB)"
+            }
+        }
+        .onChange(of: vramCapMiB) { _, newVal in
+            if newVal > 0 {
+                lastCustomVramMiB = newVal
+                if vramInputText != "\(newVal)" {
+                    vramInputText = "\(newVal)"
+                }
+            }
         }
     }
 

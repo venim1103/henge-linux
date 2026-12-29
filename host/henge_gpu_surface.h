@@ -11,9 +11,13 @@ extern "C" {
 #endif
 
 /* Jetsam & GPU VRAM governance defaults (MiB). */
+#define HENGE_GPU_MIN_VRAM_CAP_MIB             64U
+#define HENGE_GPU_MAX_VRAM_CAP_MIB             8192U
 #define HENGE_GPU_VRAM_CAP_STANDARD_MIB        256U
 #define HENGE_GPU_VRAM_CAP_ENTITLED_MIB        512U
 #define HENGE_GPU_VRAM_CAP_HIGHMEM_MIB         1024U
+#define HENGE_GPU_SHM_BAR_MIN_BYTES            (2ULL * 1024ULL * 1024ULL * 1024ULL)
+#define HENGE_GPU_SHM_BAR_MAX_BYTES            (16ULL * 1024ULL * 1024ULL * 1024ULL)
 #define HENGE_GPU_JETSAM_FLOOR_BYTES           (320ULL * 1024ULL * 1024ULL)
 #define HENGE_GPU_JETSAM_CRITICAL_FLOOR_BYTES  (64ULL * 1024ULL * 1024ULL)
 #define HENGE_GPU_LARGE_ALLOC_THRESHOLD_BYTES  (16ULL * 1024ULL * 1024ULL)
@@ -93,6 +97,8 @@ bool henge_gpu_check_vram_budget(uint64_t requested_bytes,
 uint64_t henge_gpu_clamp_memory_budget(uint64_t reported_budget_bytes,
                                        uint64_t vram_cap_bytes,
                                        uint64_t avail_memory_bytes);
+/* Compute power-of-two PCIe BAR 2/3 HOST_VISIBLE SHM aperture (>= 2 GiB, up to 16 GiB). */
+uint64_t henge_gpu_shm_bar_size_bytes(uint32_t vram_mib);
 
 /*
  * Bounded 128 MiB LRU shader disk cache (for EGL_ANDROID_blob_cache & Vulkan pipeline cache).

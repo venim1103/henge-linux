@@ -430,6 +430,20 @@ uint64_t henge_gpu_clamp_memory_budget(uint64_t reported_budget_bytes,
     return budget;
 }
 
+uint64_t henge_gpu_shm_bar_size_bytes(uint32_t vram_mib) {
+    uint64_t clamped_mib = vram_mib;
+    if (clamped_mib > HENGE_GPU_MAX_VRAM_CAP_MIB) {
+        clamped_mib = HENGE_GPU_MAX_VRAM_CAP_MIB;
+    }
+    /* Reserve 512 MiB of extra GPA aperture headroom for Venus command rings & fragmentation. */
+    uint64_t want = (clamped_mib + 512ULL) * 1024ULL * 1024ULL;
+    uint64_t bar = HENGE_GPU_SHM_BAR_MIN_BYTES;
+    while (bar < want && bar < HENGE_GPU_SHM_BAR_MAX_BYTES) {
+        bar <<= 1;
+    }
+    return bar;
+}
+
 /* ===================== Bounded 128 MiB LRU Shader Disk Cache ===================== */
 
 #ifndef PATH_MAX

@@ -208,7 +208,7 @@ int henge_virtio_gpu_init_config(HengeGpuBackendMode mode,
     if (mode != HENGE_GPU_BACKEND_GOP_2D && !gpu_mode_is_3d(mode)) {
         return -1;
     }
-    if (vram_mib < 64U || vram_mib > 2048U) {
+    if (vram_mib < HENGE_GPU_MIN_VRAM_CAP_MIB || vram_mib > HENGE_GPU_MAX_VRAM_CAP_MIB) {
         return -1;
     }
 

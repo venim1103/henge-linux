@@ -2405,7 +2405,10 @@ HengeVirglWorker *henge_virgl_worker_create(const HengeVirglWorkerConfig *cfg) {
     w->enable_virgl = cfg->enable_virgl;
     w->enable_venus = cfg->enable_venus;
     w->defer_fences_for_test = cfg->defer_fences_for_test;
-    w->vram_mib = (cfg->vram_mib >= 64U && cfg->vram_mib <= 2048U) ? cfg->vram_mib : 512U;
+    w->vram_mib = (cfg->vram_mib >= HENGE_GPU_MIN_VRAM_CAP_MIB &&
+                   cfg->vram_mib <= HENGE_GPU_MAX_VRAM_CAP_MIB)
+        ? cfg->vram_mib
+        : 512U;
     henge_venus_set_vram_cap_bytes((uint64_t)w->vram_mib * 1024ULL * 1024ULL);
     w->callback_opaque = cfg->callback_opaque;
     w->on_complete = cfg->on_complete;

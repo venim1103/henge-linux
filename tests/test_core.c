@@ -1817,8 +1817,25 @@ static void test_phase8_milestone82_venus_gate_and_budget(void) {
     HENGE_CHECK(henge_gpu_clamp_memory_budget(1024ULL << 20, 512ULL << 20, 800ULL << 20) == (480ULL << 20));
     /* When avail is 4096 MiB and VRAM cap is 512 MiB, clamps to 512 MiB VRAM cap. */
     HENGE_CHECK(henge_gpu_clamp_memory_budget(2048ULL << 20, 512ULL << 20, 4096ULL << 20) == (512ULL << 20));
+    /* High-VRAM compute split (4096 MiB cap on ~4240 MiB live headroom after 1 GiB guest RAM -> 3920 MiB). */
+    HENGE_CHECK(henge_gpu_clamp_memory_budget(4096ULL << 20, 4096ULL << 20, 4240ULL << 20) == (3920ULL << 20));
     /* When avail drops below 320 MiB floor (256 MiB), budget clamps to 0 MiB. */
     HENGE_CHECK(henge_gpu_clamp_memory_budget(512ULL << 20, 512ULL << 20, 256ULL << 20) == 0ULL);
+
+    /* Custom VRAM cap validation (up to 8192 MiB) and dynamic power-of-two BAR 2/3 aperture sizing. */
+    HengeVirtioGpuConfig hvcfg;
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_VENUS_VK, 63U, &hvcfg) == -1);
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_VENUS_VK, 4096U, &hvcfg) == 0);
+    HENGE_CHECK(hvcfg.vram_mib == 4096U);
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_VENUS_VK, HENGE_GPU_MAX_VRAM_CAP_MIB, &hvcfg) == 0);
+    HENGE_CHECK(hvcfg.vram_mib == HENGE_GPU_MAX_VRAM_CAP_MIB);
+    HENGE_CHECK(henge_virtio_gpu_init_config(HENGE_GPU_BACKEND_VENUS_VK, HENGE_GPU_MAX_VRAM_CAP_MIB + 1U, &hvcfg) == -1);
+    HENGE_CHECK(henge_gpu_shm_bar_size_bytes(512U) == (2ULL << 30));
+    HENGE_CHECK(henge_gpu_shm_bar_size_bytes(1536U) == (2ULL << 30));
+    HENGE_CHECK(henge_gpu_shm_bar_size_bytes(2048U) == (4ULL << 30));
+    HENGE_CHECK(henge_gpu_shm_bar_size_bytes(3584U) == (4ULL << 30));
+    HENGE_CHECK(henge_gpu_shm_bar_size_bytes(4096U) == (8ULL << 30));
+    HENGE_CHECK(henge_gpu_shm_bar_size_bytes(8192U) == (16ULL << 30));
 
     /* 2. Hybrid & Venus-only GPU RAM reserve tiers. */
     HENGE_CHECK(henge_gpu_ram_reserve_mib(3, 3350ULL << 20) == 640U);

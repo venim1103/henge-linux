@@ -807,7 +807,8 @@ static void henge_on_vm_exit(int reason) {
     uint32_t defaultVram = is3DOrVk
         ? henge_gpu_default_vram_cap_mib(NSProcessInfo.processInfo.physicalMemory, henge_available_memory_bytes())
         : 128U;
-    uint32_t vramMiB = (_configuredVramCapMiB >= 64U && _configuredVramCapMiB <= 2048U)
+    uint32_t vramMiB = (_configuredVramCapMiB >= HENGE_GPU_MIN_VRAM_CAP_MIB &&
+                        _configuredVramCapMiB <= HENGE_GPU_MAX_VRAM_CAP_MIB)
         ? _configuredVramCapMiB
         : defaultVram;
     henge_virtio_gpu_init_config(mode, vramMiB, &_gpuConfig);
