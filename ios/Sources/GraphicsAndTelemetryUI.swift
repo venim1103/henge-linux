@@ -251,6 +251,7 @@ struct GraphicsDisplayConfigSections: View {
     @State private var cacheClearedNotice: Bool = false
     @State private var vramInputText: String = ""
     @State private var lastCustomVramMiB: Int = 1024
+    @FocusState private var isVramInputFocused: Bool
 
     private static let minCustomVramMiB: Int = 256
     private static let maxCustomVramMiB: Int = Int(HENGE_GPU_MAX_VRAM_CAP_MIB)
@@ -373,6 +374,7 @@ struct GraphicsDisplayConfigSections: View {
                             get: { vramCapMiB == 0 },
                             set: { useAuto in
                                 if useAuto {
+                                    isVramInputFocused = false
                                     if vramCapMiB > 0 {
                                         lastCustomVramMiB = vramCapMiB
                                     }
@@ -400,21 +402,20 @@ struct GraphicsDisplayConfigSections: View {
                                 .monospacedDigit()
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 92)
+                                .focused($isVramInputFocused)
                                 .onChange(of: vramInputText) { _, newValue in
                                     let digits = newValue.filter(\.isNumber)
-                                    if let parsed = Int(digits), parsed > 0 {
-                                        let clamped = min(
-                                            max(parsed, Int(HENGE_GPU_MIN_VRAM_CAP_MIB)),
-                                            Self.maxCustomVramMiB
-                                        )
-                                        if vramCapMiB != clamped {
-                                            vramCapMiB = clamped
-                                            lastCustomVramMiB = clamped
-                                        }
+                                    if digits != newValue {
+                                        vramInputText = digits
                                     }
                                 }
                                 .onSubmit {
-                                    vramInputText = "\(effectiveConfiguredVramMiB)"
+                                    commitVramInput()
+                                }
+                                .onChange(of: isVramInputFocused) { _, focused in
+                                    if !focused {
+                                        commitVramInput()
+                                    }
                                 }
                             Stepper(
                                 "",
@@ -425,9 +426,10 @@ struct GraphicsDisplayConfigSections: View {
                                             max(newVal, Self.minCustomVramMiB),
                                             Self.maxCustomVramMiB
                                         )
+                                        vramInputText = "\(clamped)"
                                         vramCapMiB = clamped
                                         lastCustomVramMiB = clamped
-                                        vramInputText = "\(clamped)"
+                                        isVramInputFocused = false
                                     }
                                 ),
                                 in: Self.minCustomVramMiB...Self.maxCustomVramMiB,
@@ -445,9 +447,10 @@ struct GraphicsDisplayConfigSections: View {
                                         max(stepped, Self.minCustomVramMiB),
                                         sliderMaxVramMiB
                                     )
+                                    vramInputText = "\(clamped)"
                                     vramCapMiB = clamped
                                     lastCustomVramMiB = clamped
-                                    vramInputText = "\(clamped)"
+                                    isVramInputFocused = false
                                 }
                             ),
                             in: Double(Self.minCustomVramMiB)...Double(sliderMaxVramMiB),
@@ -459,14 +462,16 @@ struct GraphicsDisplayConfigSections: View {
                         ForEach(vramPresets, id: \.mib) { preset in
                             Button {
                                 if preset.mib == 0 {
+                                    isVramInputFocused = false
                                     if vramCapMiB > 0 {
                                         lastCustomVramMiB = vramCapMiB
                                     }
                                     vramCapMiB = 0
                                 } else {
+                                    vramInputText = "\(preset.mib)"
                                     vramCapMiB = preset.mib
                                     lastCustomVramMiB = preset.mib
-                                    vramInputText = "\(preset.mib)"
+                                    isVramInputFocused = false
                                 }
                             } label: {
                                 Text(preset.label)
@@ -561,10 +566,43 @@ struct GraphicsDisplayConfigSections: View {
         .onChange(of: vramCapMiB) { _, newVal in
             if newVal > 0 {
                 lastCustomVramMiB = newVal
-                if vramInputText != "\(newVal)" {
+                if !isVramInputFocused && vramInputText != "\(newVal)" {
                     vramInputText = "\(newVal)"
                 }
             }
+        }
+        .onDisappear {
+            if isVramInputFocused {
+                commitVramInput()
+                isVramInputFocused = false
+            }
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if isVramInputFocused {
+                    Spacer()
+                    Button("Done") {
+                        commitVramInput()
+                        isVramInputFocused = false
+                    }
+                }
+            }
+        }
+    }
+
+    private func commitVramInput() {
+        guard vramCapMiB > 0 else { return }
+        let digits = vramInputText.filter(\.isNumber)
+        if let parsed = Int(digits), parsed > 0 {
+            let clamped = min(
+                max(parsed, Int(HENGE_GPU_MIN_VRAM_CAP_MIB)),
+                Self.maxCustomVramMiB
+            )
+            vramCapMiB = clamped
+            lastCustomVramMiB = clamped
+            vramInputText = "\(clamped)"
+        } else {
+            vramInputText = "\(effectiveConfiguredVramMiB)"
         }
     }
 
