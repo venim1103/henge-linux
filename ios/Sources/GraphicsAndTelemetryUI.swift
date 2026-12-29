@@ -117,6 +117,15 @@ struct JetsamMemoryBreakdownBar: View {
         isJitAlreadyAllocated ? 0 : jitPoolMiB
     }
 
+    private var isGuestRamAllocated: Bool {
+        _ = refreshToken
+        return HengeVMBridge.shared.isRunning
+    }
+
+    private var pendingGuestRamMiB: Int {
+        isGuestRamAllocated ? 0 : guestRamMiB
+    }
+
     private var is3DOrVulkanBackend: Bool {
         gpuBackendMode == 1 || gpuBackendMode == 3 || gpuBackendMode == 4
     }
@@ -126,7 +135,7 @@ struct JetsamMemoryBreakdownBar: View {
     }
 
     private var maxSafeVramMiB: Int {
-        max(0, liveAvailMiB - guestRamMiB - pendingJitMiB - 320)
+        max(0, liveAvailMiB - pendingGuestRamMiB - pendingJitMiB - 320)
     }
 
     private var gpuReserveMiB: Int {
@@ -147,16 +156,16 @@ struct JetsamMemoryBreakdownBar: View {
     }
 
     private var ceilingMiB: Int {
-        max(liveAvailMiB, guestRamMiB + pendingJitMiB + gpuReserveMiB)
+        max(liveAvailMiB, pendingGuestRamMiB + pendingJitMiB + gpuReserveMiB)
     }
 
     private var freeMarginMiB: Int {
-        max(0, liveAvailMiB - guestRamMiB - pendingJitMiB - gpuReserveMiB)
+        max(0, liveAvailMiB - pendingGuestRamMiB - pendingJitMiB - gpuReserveMiB)
     }
 
     private var isOverBudget: Bool {
         let requiredReserve = (is3DOrVulkanBackend && vramCapMiB > 0) ? 128 : baseGpuReserveMiB
-        return (guestRamMiB + pendingJitMiB + requiredReserve + 256) > liveAvailMiB
+        return (pendingGuestRamMiB + pendingJitMiB + requiredReserve + 256) > liveAvailMiB
     }
 
     var body: some View {
@@ -177,14 +186,16 @@ struct JetsamMemoryBreakdownBar: View {
             GeometryReader { geo in
                 let w = max(geo.size.width, 1)
                 let denom = Double(max(ceilingMiB, 1))
-                let guestW = w * min(1.0, Double(guestRamMiB) / denom)
+                let guestW = w * min(1.0, Double(pendingGuestRamMiB) / denom)
                 let jitW = w * min(1.0, Double(pendingJitMiB) / denom)
                 let gpuW = w * min(1.0, Double(gpuReserveMiB) / denom)
 
                 HStack(spacing: 1) {
-                    Rectangle()
-                        .fill(isOverBudget ? Color.orange : Color.blue)
-                        .frame(width: max(2, guestW))
+                    if pendingGuestRamMiB > 0 {
+                        Rectangle()
+                            .fill(isOverBudget ? Color.orange : Color.blue)
+                            .frame(width: max(2, guestW))
+                    }
                     if pendingJitMiB > 0 {
                         Rectangle()
                             .fill(Color.purple)
@@ -203,7 +214,7 @@ struct JetsamMemoryBreakdownBar: View {
             .frame(height: 12)
 
             HStack(spacing: 10) {
-                legendDot(color: isOverBudget ? .orange : .blue, text: "Guest \(guestRamMiB)M")
+                legendDot(color: isOverBudget ? .orange : .blue, text: isGuestRamAllocated ? "Guest Live" : "Guest \(guestRamMiB)M")
                 legendDot(color: .purple, text: isJitAlreadyAllocated ? "JIT Live" : "JIT \(jitPoolMiB)M")
                 if gpuReserveMiB > 0 || (is3DOrVulkanBackend && vramCapMiB > 0) {
                     legendDot(color: .teal, text: gpuLegendText)
@@ -289,12 +300,17 @@ struct GraphicsDisplayConfigSections: View {
         return min(upper, Self.maxCustomVramMiB)
     }
 
+    private var isGuestRamAllocated: Bool {
+        HengeVMBridge.shared.isRunning
+    }
+
     private var effectiveLiveVramHeadroomMiB: Int? {
         let availBytes = henge_available_memory_bytes()
         guard availBytes > 0 else { return nil }
         let availMiB = Int(availBytes / (1024 * 1024))
+        let pendingGuestRam = isGuestRamAllocated ? 0 : guestRamMiB
         let pendingJit = henge_jit_current_pool(nil) ? 0 : SelfDebugJITClient.recommendedJitPoolMiB
-        return max(0, availMiB - guestRamMiB - pendingJit - 320)
+        return max(0, availMiB - pendingGuestRam - pendingJit - 320)
     }
 
     private var vramAdvisoryText: String {
@@ -306,7 +322,10 @@ struct GraphicsDisplayConfigSections: View {
             if effectiveConfiguredVramMiB > headroom {
                 return "Allocations grow on demand up to \(effectiveConfiguredVramMiB) MiB and auto-clamp at ~\(headroom) MiB (320 MiB Jetsam floor) · BAR 2/3: \(barGiB) GiB."
             }
-            return "Up to \(effectiveConfiguredVramMiB) MiB on demand (live headroom ~\(headroom) MiB after Guest RAM & 320 MiB floor) · BAR 2/3: \(barGiB) GiB."
+            let headroomBasis = isGuestRamAllocated
+                ? "live headroom ~\(headroom) MiB above 320 MiB floor"
+                : "live headroom ~\(headroom) MiB after Guest RAM & 320 MiB floor"
+            return "Up to \(effectiveConfiguredVramMiB) MiB on demand (\(headroomBasis)) · BAR 2/3: \(barGiB) GiB."
         }
         return "Custom ceiling (256–8,192 MiB) allocated on demand · PCIe BAR 2/3 aperture: \(barGiB) GiB."
     }
