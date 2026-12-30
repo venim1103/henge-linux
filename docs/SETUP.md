@@ -1,6 +1,6 @@
-# HengeLinux (`v0.4.3`) Setup & Sideloading Guide
+# HengeLinux (`v0.4.4`) Setup & Sideloading Guide
 
-This guide walks through installing **`HengeLinux` `v0.4.3`** on a non-jailbroken iPhone or iPad (**iOS 18.0 – iOS 27+**), downloading or importing ARM64 Linux distributions, enabling JIT with **StikDebug** + **LocalDevVPN**, configuring **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan 1.4 via Metal 4 KosmicKrisp / MoltenVK)**, **VirGL 3D Metal (ANGLE)**, or **2D VirtIO-GPU KMS**, installing an **LXQt Wayland or X11** graphical desktop with Vulkan ICD and Mesa Zink tooling, and using **USB-C / HDMI External Displays**, hardware keyboards/mice, and the **Safari OAuth / WebDAV** guest bridge.
+This guide walks through installing **`HengeLinux` `v0.4.4`** on a non-jailbroken iPhone or iPad (**iOS 18.0 – iOS 27+**), unlocking extra RAM (`increased-memory-limit`), downloading or importing ARM64 Linux distributions, enabling JIT with **StikDebug** + **LocalDevVPN**, configuring **Hybrid 3D (VirGL ES 3.0 + Venus Vulkan 1.4 via Metal 4 KosmicKrisp / MoltenVK)**, **Venus Vulkan 1.4 (Compute)**, **VirGL 3D Metal (ANGLE)**, or **2D VirtIO-GPU KMS** with custom VRAM ceilings up to `8 GiB`, installing an **LXQt Wayland or X11** graphical desktop with Vulkan ICD and Mesa Zink tooling, and using **USB-C / HDMI External Displays**, hardware keyboards/mice, and the **Safari OAuth / WebDAV** guest bridge.
 
 ---
 
@@ -14,7 +14,7 @@ https://github.com/user-attachments/assets/f43fef95-46a3-4820-9e91-297a34cd32b6
 
 | File | Required | Where to Download | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`HengeLinux-unsigned.ipa`** | **Yes** | [Releases (`v0.4.3`)](https://github.com/venim1103/henge-linux/releases) *(or [Nightly (`latest-ipa`)](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/HengeLinux-unsigned.ipa))* | iOS `18.0+` app (`HengeLinux.app`) + embedded JIT helper extension (`HengeLinuxJITExtension.appex`) + static `ANGLE` / `libepoxy` / `libvirglrenderer` (in-process Venus) + dynamic `MoltenVK.framework v1.4.2` & `KosmicKrisp.framework` (Mesa `26.3.1` Metal 4) |
+| **`HengeLinux-unsigned.ipa`** | **Yes** | [Releases (`v0.4.4`)](https://github.com/venim1103/henge-linux/releases) *(or [Nightly (`latest-ipa`)](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/HengeLinux-unsigned.ipa))* | iOS `18.0+` app (`HengeLinux.app`) + embedded JIT helper extension (`HengeLinuxJITExtension.appex`) + static `ANGLE` / `libepoxy` / `libvirglrenderer` (in-process Venus) + dynamic `MoltenVK.framework v1.4.2` & `KosmicKrisp.framework` (Mesa `26.3.1` Metal 4) |
 | **`code.fd` & `vars.fd`** | **Yes** *(One-Time)* | In-app (**Machines → Download Distros & Firmware**) or [Releases](https://github.com/venim1103/henge-linux/releases) | 64 MiB TianoCore EDK2 AArch64 UEFI firmware + NVRAM template (automatically shared in `Documents/Firmware/` across all VMs) |
 | **Linux Disk / Cloud / ISO Image** | **Yes** | In-app **Distro & Firmware Gallery**, [`archlinux.hvsparse`](https://github.com/venim1103/henge-linux/releases/download/latest-ipa/archlinux.hvsparse), or any official ARM64 `.qcow2` / `.img` / `.iso` | Pre-built Arch Linux image (~294 MiB) or any unmodified official ARM64 Linux cloud image or Live/Netinstall ISO |
 | **`henge-jit.js`** | **Optional** *(iOS 26+ TXM)* | [`ios/Resources/henge-jit.js`](https://raw.githubusercontent.com/venim1103/henge-linux/main/ios/Resources/henge-jit.js) | Optional custom GDB RSP script for iOS 26/27+ TXM (stock StikDebug `universal.js` works out of the box; iOS 18 needs no script) |
